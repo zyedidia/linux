@@ -37,6 +37,7 @@
  * @vq_align: the allocation alignment of virtqueue's metadata
  * @ngroups: number of vq groups that VDUSE device declares
  * @nas: number of address spaces that VDUSE device declares
+ * @flags: VDUSE_DEV_F_* flags, if VDUSE_API_VERSION >= 2, and zero otherwise
  * @reserved: for future use, needs to be initialized to zero
  * @config_size: the size of the configuration space
  * @config: the buffer of the configuration space
@@ -53,10 +54,24 @@ struct vduse_dev_config {
 	__u32 vq_align;
 	__u32 ngroups; /* if VDUSE_API_VERSION >= 1 */
 	__u32 nas; /* if VDUSE_API_VERSION >= 1 */
-	__u32 reserved[11];
+	__u32 flags; /* if VDUSE_API_VERSION >= 2 */
+	__u32 reserved[10];
 	__u32 config_size;
 	__u8 config[];
 };
+
+/*
+ * An ephemeral device lives only as long as its creator serves it. When the
+ * device's file is released, VDUSE fails the device's pending and later
+ * messages, removes it from the vDPA bus and destroys it, and the file can
+ * never be opened again. A device whose file was never opened goes the same
+ * way when the control file that created it is released. Only a virtio-input
+ * device is ephemeral, and every virtio-input device is, and its creator
+ * needs CAP_SYS_ADMIN. Its queues hold at most 256 entries. Synchronous
+ * messages to an ephemeral device time out after 5 seconds by default, and
+ * may wait 5 seconds in all until the driver's DRIVER_OK is answered.
+ */
+#define VDUSE_DEV_F_EPHEMERAL	(1 << 0)
 
 /* Create a VDUSE device which is represented by a char device (/dev/vduse/$NAME) */
 #define VDUSE_CREATE_DEV	_IOW(VDUSE_BASE, 0x02, struct vduse_dev_config)

@@ -56,6 +56,12 @@
 /* 128 MB reserved for virtqueue creation */
 #define VDUSE_IOVA_SIZE (VDUSE_MAX_BOUNCE_SIZE + 128 * 1024 * 1024)
 #define VDUSE_MSG_DEFAULT_TIMEOUT 30
+#define VDUSE_EPHEMERAL_MSG_TIMEOUT 5
+/*
+ * The host driver allocates each ring at its largest size, and an input
+ * device's queues need few entries.
+ */
+#define VDUSE_EPHEMERAL_MAX_VQ_SIZE 256
 #define VDUSE_MAX_SHM 8
 #define VDUSE_MAX_SHM_SIZE (1ULL << 40)
 #define VDUSE_MAX_SHM_FILES 16
@@ -101,6 +107,14 @@ struct vduse_dev;
 struct vduse_vdpa {
 	struct vdpa_device vdpa;
 	struct vduse_dev *dev;
+	/*
+	 * Registered is set under vduse_lock once vdpa_dev_add() has put the
+	 * device on the bus. Unregistered is set under vduse_lock by whichever
+	 * of vdpa_dev_del() and the reaper of ephemeral devices takes it off,
+	 * so that only one does.
+	 */
+	bool registered;
+	bool unregistered;
 };
 
 struct vduse_umem {
@@ -196,6 +210,46 @@ struct vduse_dev {
 	int minor;
 	bool broken;
 	bool connected;
+	/*
+	 * Flags holds VDUSE_DEV_F_*. An ephemeral device is dead once its
+	 * file is released, under vduse_lock and dev->lock, and the reaper
+	 * then removes it.
+	 */
+	u32 flags;
+	bool dead;
+	/*
+	 * The control file that created the device, until it is released,
+	 * and whether the device's file was ever opened, under vduse_lock.
+	 * An ephemeral device that its creator never opened is dead once the
+	 * creator's control file is released.
+	 */
+	struct vduse_control *creator;
+	bool opened;
+	/*
+	 * The time that relayed configuration writes have waited since the
+	 * last reset. For an ephemeral device, once it passes the message
+	 * timeout, or one write times out, config_writes_failed is set and
+	 * later writes are dropped without waiting, so that a device that
+	 * answers each write just in time cannot hold up the driver's probe,
+	 * and the vDPA bus with it, for many timeouts.
+	 */
+	unsigned long config_write_wait;
+	bool config_writes_failed;
+	/*
+	 * For an ephemeral device, the time that synchronous messages have
+	 * waited, under msg_lock, until the driver's DRIVER_OK is answered.
+	 * A reset before then, such as the one that starts the probe, keeps
+	 * the time. A device that answers each message just in time would
+	 * otherwise hold up the driver's probe, and the vDPA bus with it, for
+	 * many timeouts. Past one message timeout in all, the device is
+	 * broken.
+	 */
+	unsigned long sync_wait;
+	bool sync_settled;
+	/* The ready uevent goes out once. */
+	bool ready_announced;
+	/* The device holds one of the nr_ephemeral slots, under vduse_lock. */
+	bool counted;
 	u64 api_version;
 	u64 device_features;
 	u64 driver_features;
@@ -239,6 +293,7 @@ struct vduse_dev_msg {
 	struct list_head list;
 	wait_queue_head_t waitq;
 	bool completed;
+	bool timed_out;
 };
 
 struct vduse_control {
@@ -259,12 +314,29 @@ module_param(inline_irq, bool, 0644);
 MODULE_PARM_DESC(inline_irq,
 	"Run a virtqueue's callback in the injecting thread when the thread runs on one of the queue's affinity CPUs (default: true)");
 
+static unsigned int max_ephemeral = 64;
+module_param(max_ephemeral, uint, 0644);
+MODULE_PARM_DESC(max_ephemeral,
+	"The largest number of ephemeral devices that may exist at once (default: 64)");
+
+/*
+ * The live ephemeral devices, and the dead ones that are not destroyed yet,
+ * which a process that keeps the host's driver of them open can delay, under
+ * vduse_lock.
+ */
+static unsigned int nr_ephemeral;
+static unsigned int nr_dead;
+
+static void vduse_reap(struct work_struct *work);
+static DECLARE_DELAYED_WORK(vduse_reap_work, vduse_reap);
+
 static u32 allowed_device_id[] = {
 	VIRTIO_ID_BLOCK,
 	VIRTIO_ID_NET,
 	VIRTIO_ID_FS,
 	VIRTIO_ID_GPU,
 	VIRTIO_ID_MAC80211_WLAN,
+	VIRTIO_ID_INPUT,
 };
 
 static inline struct vduse_dev *vdpa_to_vduse(struct vdpa_device *vdpa)
@@ -339,13 +411,32 @@ static void vduse_dev_broken(struct vduse_dev *dev)
 }
 
 /*
+ * Mark an ephemeral device dead, so that it cannot be opened or attached
+ * again and the reaper removes it. Its slot is free at once, since a
+ * process that keeps the host's driver of it open can delay the removal
+ * indefinitely. Called with vduse_lock and dev->lock held.
+ */
+static void vduse_dev_kill(struct vduse_dev *dev)
+{
+	if (!dev->dead)
+		nr_dead++;
+	dev->dead = true;
+	if (dev->counted) {
+		nr_ephemeral--;
+		dev->counted = false;
+	}
+}
+
+/*
  * Send a message and wait for its response. A timeout marks the device
- * broken only with break_on_timeout.
+ * broken only with break_on_timeout, and an ephemeral device that uses up
+ * its budget before DRIVER_OK is broken either way.
  */
 static int __vduse_dev_msg_sync(struct vduse_dev *dev,
 				struct vduse_dev_msg *msg,
 				bool break_on_timeout)
 {
+	unsigned long start, budget = 0, left = 0;
 	int ret;
 
 	if (unlikely(dev->broken))
@@ -362,8 +453,21 @@ static int __vduse_dev_msg_sync(struct vduse_dev *dev,
 	msg->req.request_id = dev->msg_unique++;
 	vduse_enqueue_msg(&dev->send_list, msg);
 	wake_up(&dev->waitq);
+	/*
+	 * The messages to an ephemeral device until DRIVER_OK is answered
+	 * share one budget, and each waits only for what is left of it.
+	 */
+	if ((dev->flags & VDUSE_DEV_F_EPHEMERAL) && !dev->sync_settled) {
+		budget = (unsigned long)(dev->msg_timeout ?:
+					 VDUSE_MSG_DEFAULT_TIMEOUT) * HZ;
+		left = budget > dev->sync_wait ? budget - dev->sync_wait : 1;
+	}
 	spin_unlock(&dev->msg_lock);
-	if (dev->msg_timeout)
+	start = jiffies;
+	if (left)
+		ret = wait_event_killable_timeout(msg->waitq, msg->completed,
+						  left);
+	else if (dev->msg_timeout)
 		ret = wait_event_killable_timeout(msg->waitq, msg->completed,
 						  (long)dev->msg_timeout * HZ);
 	else
@@ -373,11 +477,20 @@ static int __vduse_dev_msg_sync(struct vduse_dev *dev,
 	if (!msg->completed) {
 		list_del(&msg->list);
 		msg->resp.result = VDUSE_REQ_RESULT_FAILED;
+		msg->timed_out = !ret;
 		/* Mark the device as malfunction when there is a timeout */
 		if (!ret && break_on_timeout)
 			vduse_dev_broken(dev);
 	}
 	ret = (msg->resp.result == VDUSE_REQ_RESULT_OK) ? 0 : -EIO;
+	if (budget && !dev->sync_settled) {
+		dev->sync_wait += jiffies - start;
+		if (dev->sync_wait >= budget)
+			vduse_dev_broken(dev);
+		else if (!ret && msg->req.type == VDUSE_SET_STATUS &&
+			 (msg->req.s.status & VIRTIO_CONFIG_S_DRIVER_OK))
+			dev->sync_settled = true;
+	}
 	spin_unlock(&dev->msg_lock);
 
 	return ret;
@@ -592,6 +705,14 @@ static __poll_t vduse_dev_poll(struct file *file, poll_table *wait)
 static void vduse_dev_reset(struct vduse_dev *dev)
 {
 	int i;
+
+	WRITE_ONCE(dev->config_writes_failed, false);
+	dev->config_write_wait = 0;
+	spin_lock(&dev->msg_lock);
+	if (dev->sync_settled)
+		dev->sync_wait = 0;
+	dev->sync_settled = false;
+	spin_unlock(&dev->msg_lock);
 
 	/* The coherent mappings are handled in vduse_dev_free_coherent() */
 	for (i = 0; i < dev->nas; i++) {
@@ -949,10 +1070,14 @@ static void vduse_vdpa_set_config(struct vdpa_device *vdpa, unsigned int offset,
 			const void *buf, unsigned int len)
 {
 	struct vduse_dev *dev = vdpa_to_vduse(vdpa);
+	unsigned long start, budget;
 	struct vduse_dev_msg msg;
 	unsigned int n;
+	int err;
 
+	budget = (unsigned long)(dev->msg_timeout ?: VDUSE_MSG_DEFAULT_TIMEOUT) * HZ;
 	if (dev->api_version < VDUSE_API_VERSION_2 ||
+	    READ_ONCE(dev->config_writes_failed) ||
 	    offset > dev->config_size || len > dev->config_size - offset)
 		return;
 
@@ -963,7 +1088,26 @@ static void vduse_vdpa_set_config(struct vdpa_device *vdpa, unsigned int offset,
 		msg.req.config_write.offset = offset;
 		msg.req.config_write.length = n;
 		memcpy(msg.req.config_write.data, buf, n);
-		if (__vduse_dev_msg_sync(dev, &msg, false))
+		start = jiffies;
+		err = __vduse_dev_msg_sync(dev, &msg, false);
+		/*
+		 * vdpa_set_config() holds the vDPA device's cf_lock for
+		 * writing, which serializes the writes, so the sum needs no
+		 * lock of its own. A failed write counts too, since a device
+		 * can fail each write just before its timeout.
+		 */
+		dev->config_write_wait += jiffies - start;
+		/*
+		 * A device that lets one write time out would make every later
+		 * write wait as long, which for a driver that writes in a
+		 * loop, such as virtio_input's probe, adds up to many minutes.
+		 */
+		if ((dev->flags & VDUSE_DEV_F_EPHEMERAL) &&
+		    (msg.timed_out || dev->config_write_wait > budget)) {
+			WRITE_ONCE(dev->config_writes_failed, true);
+			return;
+		}
+		if (err)
 			return;
 	}
 }
@@ -1852,11 +1996,20 @@ static void vduse_vdpa_set_shm_cb(struct vdpa_device *vdpa,
 	up_write(&dev->shm_cb_sem);
 }
 
+/*
+ * The reaper looks at dev->vdev under vduse_lock. No reference to the vDPA
+ * device is dropped with vduse_lock held, so taking it here cannot deadlock.
+ */
 static void vduse_vdpa_free(struct vdpa_device *vdpa)
 {
 	struct vduse_dev *dev = vdpa_to_vduse(vdpa);
 
+	mutex_lock(&vduse_lock);
 	dev->vdev = NULL;
+	/* The last reference to a dead device's vDPA device is gone. */
+	if (dev->dead)
+		mod_delayed_work(system_dfl_wq, &vduse_reap_work, 0);
+	mutex_unlock(&vduse_lock);
 }
 
 static const struct vdpa_config_ops vduse_vdpa_config_ops = {
@@ -2440,6 +2593,7 @@ static long vduse_dev_ioctl(struct file *file, unsigned int cmd,
 		break;
 	case VDUSE_VQ_SETUP: {
 		struct vduse_vq_config config;
+		bool was_ready;
 		u32 index;
 
 		ret = -EFAULT;
@@ -2465,10 +2619,27 @@ static long vduse_dev_ioctl(struct file *file, unsigned int cmd,
 				 sizeof(config.reserved2)))
 			break;
 
+		if ((dev->flags & VDUSE_DEV_F_EPHEMERAL) &&
+		    config.max_size > VDUSE_EPHEMERAL_MAX_VQ_SIZE)
+			break;
+
 		index = array_index_nospec(config.index, dev->vq_num);
+		was_ready = vduse_dev_is_ready(dev);
 		dev->vqs[index]->num_max = config.max_size;
 		dev->vqs[index]->group = config.group;
 		ret = 0;
+
+		/*
+		 * The add uevent comes before the device can be attached,
+		 * which needs every queue set up, so a change uevent tells
+		 * udev when it can.
+		 */
+		if (!was_ready && vduse_dev_is_ready(dev) &&
+		    !xchg(&dev->ready_announced, true)) {
+			char *envp[] = { "VDUSE_READY=1", NULL };
+
+			kobject_uevent_env(&dev->dev->kobj, KOBJ_CHANGE, envp);
+		}
 		break;
 	}
 	case VDUSE_VQ_GET_INFO: {
@@ -2807,6 +2978,8 @@ static long vduse_dev_compat_ioctl(struct file *file, unsigned int cmd,
 static int vduse_dev_release(struct inode *inode, struct file *file)
 {
 	struct vduse_dev *dev = file->private_data;
+	/* Once dev is unlocked below, the reaper or a destroy may free it. */
+	bool ephemeral = dev->flags & VDUSE_DEV_F_EPHEMERAL;
 
 	vduse_shm_revoke(dev);
 
@@ -2817,10 +2990,26 @@ static int vduse_dev_release(struct inode *inode, struct file *file)
 					     dev->as[i].domain->bounce_size);
 	mutex_unlock(&dev->domain_lock);
 	spin_lock(&dev->msg_lock);
-	/* Make sure the inflight messages can processed after reconncection */
-	list_splice_init(&dev->recv_list, &dev->send_list);
+	if (ephemeral) {
+		/* Nobody can answer the messages any more. */
+		vduse_dev_broken(dev);
+	} else {
+		/* Make sure the inflight messages can be processed after reconnection. */
+		list_splice_init(&dev->recv_list, &dev->send_list);
+	}
 	spin_unlock(&dev->msg_lock);
+
+	/* The reaper and vdpa_dev_add() check dead under vduse_lock. */
+	mutex_lock(&vduse_lock);
+	mutex_lock(&dev->lock);
 	dev->connected = false;
+	if (ephemeral)
+		vduse_dev_kill(dev);
+	mutex_unlock(&dev->lock);
+	mutex_unlock(&vduse_lock);
+
+	if (ephemeral)
+		mod_delayed_work(system_dfl_wq, &vduse_reap_work, 0);
 
 	return 0;
 }
@@ -2838,11 +3027,16 @@ static int vduse_dev_open(struct inode *inode, struct file *file)
 	}
 
 	mutex_lock(&dev->lock);
+	if (dev->dead) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 	if (dev->connected)
 		goto unlock;
 
 	ret = 0;
 	dev->connected = true;
+	dev->opened = true;
 	file->private_data = dev;
 unlock:
 	mutex_unlock(&dev->lock);
@@ -3077,6 +3271,10 @@ static int vduse_destroy_dev(char *name)
 	vduse_dev_reset(dev);
 	device_destroy(&vduse_class, MKDEV(MAJOR(vduse_major), dev->minor));
 	idr_remove(&vduse_idr, dev->minor);
+	if (dev->counted)
+		nr_ephemeral--;
+	if (dev->dead)
+		nr_dead--;
 	kvfree(dev->config);
 	vduse_dev_deinit_vqs(dev);
 	for (int i = 0; i < dev->nas; i++) {
@@ -3134,6 +3332,20 @@ static bool vduse_validate_config(struct vduse_dev_config *config,
 
 	if (api_version < VDUSE_API_VERSION_1 &&
 	    (config->ngroups || config->nas))
+		return false;
+
+	if (config->flags & ~VDUSE_DEV_F_EPHEMERAL ||
+	    (api_version < VDUSE_API_VERSION_2 && config->flags))
+		return false;
+
+	/*
+	 * An input device must disappear with its creator, so that a key it
+	 * holds down is released, and only an input device, which needs
+	 * CAP_SYS_ADMIN, may be ephemeral, so that unprivileged creators
+	 * cannot take the max_ephemeral slots.
+	 */
+	if ((config->device_id == VIRTIO_ID_INPUT) !=
+	    !!(config->flags & VDUSE_DEV_F_EPHEMERAL))
 		return false;
 
 	if (api_version >= VDUSE_API_VERSION_1) {
@@ -3229,21 +3441,57 @@ unlock:
 
 static DEVICE_ATTR_RW(bounce_size);
 
+/*
+ * The device type and whether the device is ephemeral, so that a udev rule
+ * can check what it attaches. The name says nothing reliable, since the
+ * creator chooses it.
+ */
+static ssize_t device_id_show(struct device *device,
+			      struct device_attribute *attr, char *buf)
+{
+	struct vduse_dev *dev = dev_get_drvdata(device);
+
+	return sysfs_emit(buf, "%u\n", dev->device_id);
+}
+
+static DEVICE_ATTR_RO(device_id);
+
+static ssize_t ephemeral_show(struct device *device,
+			      struct device_attribute *attr, char *buf)
+{
+	struct vduse_dev *dev = dev_get_drvdata(device);
+
+	return sysfs_emit(buf, "%d\n", !!(dev->flags & VDUSE_DEV_F_EPHEMERAL));
+}
+
+static DEVICE_ATTR_RO(ephemeral);
+
 static struct attribute *vduse_dev_attrs[] = {
 	&dev_attr_msg_timeout.attr,
 	&dev_attr_bounce_size.attr,
+	&dev_attr_device_id.attr,
+	&dev_attr_ephemeral.attr,
 	NULL
 };
 
 ATTRIBUTE_GROUPS(vduse_dev);
 
-static int vduse_create_dev(struct vduse_dev_config *config,
+static int vduse_create_dev(struct file *file, struct vduse_dev_config *config,
 			    void *config_buf, u64 api_version)
 {
 	int ret;
 	struct vduse_dev *dev;
 
 	ret = -EPERM;
+	/*
+	 * An input device types into the host's session, as /dev/uinput
+	 * does, which only root may open. The creator is the process that
+	 * opened the control device, so that a launcher that opens it as root
+	 * can hand it to an unprivileged creator.
+	 */
+	if (config->device_id == VIRTIO_ID_INPUT &&
+	    !file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN))
+		goto err;
 	if ((config->device_id == VIRTIO_ID_NET ||
 	     config->device_id == VIRTIO_ID_MAC80211_WLAN) &&
 	    !capable(CAP_NET_ADMIN))
@@ -3255,12 +3503,19 @@ static int vduse_create_dev(struct vduse_dev_config *config,
 	if (vduse_find_dev(config->name))
 		goto err;
 
+	ret = -ENOSPC;
+	if ((config->flags & VDUSE_DEV_F_EPHEMERAL) &&
+	    (nr_ephemeral >= max_ephemeral || nr_dead >= 4 * max_ephemeral))
+		goto err;
+
 	ret = -ENOMEM;
 	dev = vduse_dev_create();
 	if (!dev)
 		goto err;
 
 	dev->api_version = api_version;
+	dev->flags = config->flags;
+	dev->creator = file->private_data;
 	dev->device_features = config->features;
 	dev->device_id = config->device_id;
 	dev->vendor_id = config->vendor_id;
@@ -3297,7 +3552,12 @@ static int vduse_create_dev(struct vduse_dev_config *config,
 		goto err_idr;
 
 	dev->minor = ret;
-	dev->msg_timeout = VDUSE_MSG_DEFAULT_TIMEOUT;
+	/*
+	 * An ephemeral device serves a driver that a user waits on, such as
+	 * a keyboard's, and its creator can always make it again.
+	 */
+	dev->msg_timeout = (config->flags & VDUSE_DEV_F_EPHEMERAL) ?
+			   VDUSE_EPHEMERAL_MSG_TIMEOUT : VDUSE_MSG_DEFAULT_TIMEOUT;
 	dev->dev = device_create_with_groups(&vduse_class, NULL,
 				MKDEV(MAJOR(vduse_major), dev->minor),
 				dev, vduse_dev_groups, "%s", config->name);
@@ -3310,6 +3570,10 @@ static int vduse_create_dev(struct vduse_dev_config *config,
 	if (ret)
 		goto err_vqs;
 
+	if (dev->flags & VDUSE_DEV_F_EPHEMERAL) {
+		nr_ephemeral++;
+		dev->counted = true;
+	}
 	__module_get(THIS_MODULE);
 
 	return 0;
@@ -3379,7 +3643,7 @@ static long vduse_ioctl(struct file *file, unsigned int cmd,
 			break;
 		}
 		config.name[VDUSE_NAME_MAX - 1] = '\0';
-		ret = vduse_create_dev(&config, buf, control->api_version);
+		ret = vduse_create_dev(file, &config, buf, control->api_version);
 		if (ret)
 			kvfree(buf);
 		break;
@@ -3407,6 +3671,34 @@ static long vduse_ioctl(struct file *file, unsigned int cmd,
 static int vduse_release(struct inode *inode, struct file *file)
 {
 	struct vduse_control *control = file->private_data;
+	struct vduse_dev *dev;
+	bool reap = false;
+	int id;
+
+	/*
+	 * An ephemeral device is removed when its file is released, which
+	 * never happens to one that was never opened, so such a device goes
+	 * with its creator.
+	 */
+	mutex_lock(&vduse_lock);
+	idr_for_each_entry(&vduse_idr, dev, id) {
+		if (dev->creator != control)
+			continue;
+		dev->creator = NULL;
+		mutex_lock(&dev->lock);
+		if ((dev->flags & VDUSE_DEV_F_EPHEMERAL) && !dev->opened &&
+		    !dev->connected) {
+			spin_lock(&dev->msg_lock);
+			vduse_dev_broken(dev);
+			spin_unlock(&dev->msg_lock);
+			vduse_dev_kill(dev);
+			reap = true;
+		}
+		mutex_unlock(&dev->lock);
+	}
+	mutex_unlock(&vduse_lock);
+	if (reap)
+		mod_delayed_work(system_dfl_wq, &vduse_reap_work, 0);
 
 	kfree(control);
 	return 0;
@@ -3471,7 +3763,7 @@ static int vdpa_dev_add(struct vdpa_mgmt_dev *mdev, const char *name,
 
 	mutex_lock(&vduse_lock);
 	dev = vduse_find_dev(name);
-	if (!dev || !vduse_dev_is_ready(dev)) {
+	if (!dev || dev->dead || !vduse_dev_is_ready(dev)) {
 		mutex_unlock(&vduse_lock);
 		return -EINVAL;
 	}
@@ -3499,6 +3791,13 @@ static int vdpa_dev_add(struct vdpa_mgmt_dev *mdev, const char *name,
 	if (ret)
 		goto err_register;
 
+	mutex_lock(&vduse_lock);
+	dev->vdev->registered = true;
+	/* A device that died while it registered waits for the reaper. */
+	if (dev->dead)
+		mod_delayed_work(system_dfl_wq, &vduse_reap_work, 0);
+	mutex_unlock(&vduse_lock);
+
 	return 0;
 
 err_register:
@@ -3520,7 +3819,101 @@ err:
 
 static void vdpa_dev_del(struct vdpa_mgmt_dev *mdev, struct vdpa_device *dev)
 {
-	_vdpa_unregister_device(dev);
+	struct vduse_vdpa *vdev = container_of(dev, struct vduse_vdpa, vdpa);
+	bool unregistered;
+
+	/* The reaper may already be unregistering the device. */
+	mutex_lock(&vduse_lock);
+	unregistered = vdev->unregistered;
+	vdev->unregistered = true;
+	mutex_unlock(&vduse_lock);
+
+	if (!unregistered)
+		_vdpa_unregister_device(dev);
+}
+
+/*
+ * Remove the ephemeral devices whose files were released: take each off the
+ * vDPA bus, then destroy it. The vDPA core takes its lock before vduse_lock,
+ * so a device is unregistered without vduse_lock. It is destroyed once the
+ * last reference to its vDPA device is gone, which a holder of a reference
+ * can delay, so the reaper then tries again later.
+ */
+static void vduse_reap(struct work_struct *work)
+{
+	/*
+	 * A device that vdpa_dev_add() is still registering, or whose vDPA
+	 * device still has references after it left the bus, is tried again
+	 * later, less often each time, until the reaper makes progress. A
+	 * vhost-vdpa driver that the host's root bound to a device holds the
+	 * reaper in the unregister until its file is closed, as it holds vdpa
+	 * dev del.
+	 */
+	static unsigned long delay = HZ / 10;
+	struct vduse_dev *dev;
+	bool again = false;
+	int id;
+
+restart:
+	mutex_lock(&vduse_lock);
+	idr_for_each_entry(&vduse_idr, dev, id) {
+		struct vdpa_device *vdpa;
+
+		if (!dev->dead)
+			continue;
+
+		/*
+		 * The device is registered by vdpa_dev_add() without
+		 * vduse_lock, and a device that is not registered yet may
+		 * still fail to register and be freed.
+		 */
+		if (dev->vdev && !dev->vdev->unregistered &&
+		    !dev->vdev->registered) {
+			again = true;
+			continue;
+		}
+
+		if (dev->vdev && !dev->vdev->unregistered) {
+			dev->vdev->unregistered = true;
+			vdpa = &dev->vdev->vdpa;
+			get_device(&vdpa->dev);
+			mutex_unlock(&vduse_lock);
+			vdpa_unregister_device(vdpa);
+			put_device(&vdpa->dev);
+			delay = HZ / 10;
+			goto restart;
+		}
+
+		if (dev->vdev) {
+			again = true;
+			continue;
+		}
+
+		/* The device is gone from the IDR, so the walk starts over. */
+		if (vduse_destroy_dev(dev->name)) {
+			again = true;
+		} else {
+			delay = HZ / 10;
+			goto unlock_restart;
+		}
+	}
+	mutex_unlock(&vduse_lock);
+
+	/*
+	 * queue_delayed_work() keeps the earlier time of a run that a release
+	 * has already queued.
+	 */
+	if (again) {
+		queue_delayed_work(system_dfl_wq, &vduse_reap_work, delay);
+		delay = min(delay * 2, 30UL * HZ);
+	} else {
+		delay = HZ / 10;
+	}
+	return;
+
+unlock_restart:
+	mutex_unlock(&vduse_lock);
+	goto restart;
 }
 
 static const struct vdpa_mgmtdev_ops vdpa_dev_mgmtdev_ops = {
@@ -3533,6 +3926,7 @@ static struct virtio_device_id id_table[] = {
 	{ VIRTIO_ID_NET, VIRTIO_DEV_ANY_ID },
 	{ VIRTIO_ID_GPU, VIRTIO_DEV_ANY_ID },
 	{ VIRTIO_ID_MAC80211_WLAN, VIRTIO_DEV_ANY_ID },
+	{ VIRTIO_ID_INPUT, VIRTIO_DEV_ANY_ID },
 	{ 0 },
 };
 
@@ -3660,6 +4054,8 @@ module_init(vduse_init);
 
 static void vduse_exit(void)
 {
+	/* Every device holds the module, but the reaper may still run. */
+	cancel_delayed_work_sync(&vduse_reap_work);
 	vduse_mgmtdev_exit();
 	vduse_domain_exit();
 	destroy_workqueue(vduse_irq_bound_wq);

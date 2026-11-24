@@ -17,6 +17,20 @@ struct virtio_input {
 	char                       serial[64];
 	char                       phys[64];
 	struct virtqueue           *evt, *sts;
+	/*
+	 * Handles the events that one callback leaves for later, a jiffy
+	 * later, so that a device that refills the ring at once cannot keep a
+	 * worker busy.
+	 */
+	struct delayed_work        evt_work;
+	/*
+	 * Under lock: one context at a time reports events, so that they stay
+	 * in order, and another that finds it busy asks it to look again.
+	 */
+	bool                       draining;
+	bool                       rerun;
+	/* Woken when a context stops reporting events while not ready. */
+	wait_queue_head_t          drain_wq;
 	__dma_from_device_group_begin();
 	struct virtio_input_event  evts[64];
 	__dma_from_device_group_end();
@@ -33,16 +47,37 @@ static void virtinput_queue_evtbuf(struct virtio_input *vi,
 	virtqueue_add_inbuf_cache_clean(vi->evt, sg, 1, evtbuf, GFP_ATOMIC);
 }
 
-static void virtinput_recv_events(struct virtqueue *vq)
+/*
+ * Report the events that the device has completed, at most as many per call
+ * as the driver has event buffers, since each buffer goes straight back to
+ * the device, and a device that completes every buffer as soon as it
+ * reappears would otherwise keep the caller here indefinitely. The rest are
+ * left to a work item. A buffer shorter than an event is reposted without
+ * being reported.
+ */
+static void __virtinput_recv_events(struct virtio_input *vi)
 {
-	struct virtio_input *vi = vq->vdev->priv;
 	struct virtio_input_event *event;
+	unsigned int len, budget;
 	unsigned long flags;
-	unsigned int len;
 
 	spin_lock_irqsave(&vi->lock, flags);
-	if (vi->ready) {
-		while ((event = virtqueue_get_buf(vi->evt, &len)) != NULL) {
+	if (vi->draining) {
+		vi->rerun = true;
+		goto unlock;
+	}
+	WRITE_ONCE(vi->draining, true);
+	budget = ARRAY_SIZE(vi->evts);
+	do {
+		vi->rerun = false;
+		/* Remove clears ready, and the lock is dropped below. */
+		while (vi->ready && budget &&
+		       (event = virtqueue_get_buf(vi->evt, &len)) != NULL) {
+			budget--;
+			if (len < sizeof(*event)) {
+				virtinput_queue_evtbuf(vi, event);
+				continue;
+			}
 			spin_unlock_irqrestore(&vi->lock, flags);
 			input_event(vi->idev,
 				    le16_to_cpu(event->type),
@@ -51,9 +86,47 @@ static void virtinput_recv_events(struct virtqueue *vq)
 			spin_lock_irqsave(&vi->lock, flags);
 			virtinput_queue_evtbuf(vi, event);
 		}
-		virtqueue_kick(vq);
+	} while (vi->ready && budget && vi->rerun);
+	if (vi->ready) {
+		virtqueue_kick(vi->evt);
+		if (!budget)
+			schedule_delayed_work(&vi->evt_work, 1);
 	}
+	WRITE_ONCE(vi->draining, false);
+	if (!vi->ready)
+		wake_up(&vi->drain_wq);
+unlock:
 	spin_unlock_irqrestore(&vi->lock, flags);
+}
+
+static void virtinput_recv_events(struct virtqueue *vq)
+{
+	__virtinput_recv_events(vq->vdev->priv);
+}
+
+/*
+ * Stop reporting events: once ready is clear, no callback starts to, the
+ * one that may be reporting now finishes, and the work is not queued again.
+ */
+static void virtinput_stop_events(struct virtio_input *vi)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&vi->lock, flags);
+	vi->ready = false;
+	spin_unlock_irqrestore(&vi->lock, flags);
+	/*
+	 * A waiter rather than a spin, since the work that reports events can
+	 * be preempted while it does, by a stopper on the same CPU.
+	 */
+	wait_event(vi->drain_wq, !READ_ONCE(vi->draining));
+	cancel_delayed_work_sync(&vi->evt_work);
+}
+
+static void virtinput_evt_work(struct work_struct *work)
+{
+	__virtinput_recv_events(container_of(to_delayed_work(work),
+					     struct virtio_input, evt_work));
 }
 
 /*
@@ -172,6 +245,23 @@ static void virtinput_cfg_bits(struct virtio_input *vi, int select, int subsel,
 		__set_bit(subsel, vi->idev->evbit);
 }
 
+/*
+ * Touch hardware has far fewer slots, and each one makes every reader's
+ * buffer larger.
+ */
+#define VIRTINPUT_MAX_SLOTS 64
+
+/*
+ * The name and serial go into newline-separated files, such as
+ * /proc/bus/input/devices, so control characters and quotes are replaced.
+ */
+static void virtinput_clean_string(char *s)
+{
+	for (; *s; s++)
+		if (*s < 0x20 || *s == 0x7f || *s == '"' || *s == '\\')
+			*s = '_';
+}
+
 static void virtinput_cfg_abs(struct virtio_input *vi, int abs)
 {
 	u32 mi, ma, re, fu, fl;
@@ -179,6 +269,16 @@ static void virtinput_cfg_abs(struct virtio_input *vi, int abs)
 	virtinput_cfg_select(vi, VIRTIO_INPUT_CFG_ABS_INFO, abs);
 	virtio_cread_le(vi->vdev, struct virtio_input_config, u.abs.min, &mi);
 	virtio_cread_le(vi->vdev, struct virtio_input_config, u.abs.max, &ma);
+	/*
+	 * An axis whose range is empty, or wider than an int holds, is
+	 * dropped, since handlers such as mousedev divide by max - min.
+	 */
+	if ((s32)mi > (s32)ma || (s64)(s32)ma - (s32)mi > INT_MAX) {
+		dev_warn(&vi->vdev->dev, "dropping axis %d with range %d to %d\n",
+			 abs, (s32)mi, (s32)ma);
+		__clear_bit(abs, vi->idev->absbit);
+		return;
+	}
 	virtio_cread_le(vi->vdev, struct virtio_input_config, u.abs.res, &re);
 	virtio_cread_le(vi->vdev, struct virtio_input_config, u.abs.fuzz, &fu);
 	virtio_cread_le(vi->vdev, struct virtio_input_config, u.abs.flat, &fl);
@@ -219,10 +319,25 @@ static void virtinput_fill_evt(struct virtio_input *vi)
 	spin_unlock_irqrestore(&vi->lock, flags);
 }
 
+/*
+ * Take back the buffers that the device still holds, after a reset. The
+ * event buffers are part of vi, but detaching them also unmaps them, which a
+ * device behind an IOMMU or a bounce buffer, such as VDUSE, needs before its
+ * mappings go away.
+ */
+static void virtinput_detach_bufs(struct virtio_input *vi)
+{
+	void *buf;
+
+	while (virtqueue_detach_unused_buf(vi->evt))
+		;
+	while ((buf = virtqueue_detach_unused_buf(vi->sts)) != NULL)
+		kfree(buf);
+}
+
 static int virtinput_probe(struct virtio_device *vdev)
 {
 	struct virtio_input *vi;
-	unsigned long flags;
 	size_t size;
 	int abs, err, nslots;
 
@@ -236,6 +351,8 @@ static int virtinput_probe(struct virtio_device *vdev)
 	vdev->priv = vi;
 	vi->vdev = vdev;
 	spin_lock_init(&vi->lock);
+	INIT_DELAYED_WORK(&vi->evt_work, virtinput_evt_work);
+	init_waitqueue_head(&vi->drain_wq);
 
 	err = virtinput_init_vqs(vi);
 	if (err)
@@ -248,14 +365,17 @@ static int virtinput_probe(struct virtio_device *vdev)
 	}
 	input_set_drvdata(vi->idev, vi);
 
+	/* The strings keep their last byte for the NUL. */
 	size = virtinput_cfg_select(vi, VIRTIO_INPUT_CFG_ID_NAME, 0);
 	virtio_cread_bytes(vi->vdev, offsetof(struct virtio_input_config,
 					      u.string),
-			   vi->name, min(size, sizeof(vi->name)));
+			   vi->name, min(size, sizeof(vi->name) - 1));
+	virtinput_clean_string(vi->name);
 	size = virtinput_cfg_select(vi, VIRTIO_INPUT_CFG_ID_SERIAL, 0);
 	virtio_cread_bytes(vi->vdev, offsetof(struct virtio_input_config,
 					      u.string),
-			   vi->serial, min(size, sizeof(vi->serial)));
+			   vi->serial, min(size, sizeof(vi->serial) - 1));
+	virtinput_clean_string(vi->serial);
 	snprintf(vi->phys, sizeof(vi->phys),
 		 "virtio%d/input0", vdev->index);
 	vi->idev->name = vi->name;
@@ -311,7 +431,8 @@ static int virtinput_probe(struct virtio_device *vdev)
 		}
 
 		if (test_bit(ABS_MT_SLOT, vi->idev->absbit)) {
-			nslots = input_abs_get_max(vi->idev, ABS_MT_SLOT) + 1;
+			nslots = min_t(int, input_abs_get_max(vi->idev, ABS_MT_SLOT),
+				       VIRTINPUT_MAX_SLOTS - 1) + 1;
 			err = input_mt_init_slots(vi->idev, nslots, 0);
 			if (err)
 				goto err_mt_init_slots;
@@ -328,9 +449,13 @@ static int virtinput_probe(struct virtio_device *vdev)
 	return 0;
 
 err_input_register:
-	spin_lock_irqsave(&vi->lock, flags);
-	vi->ready = false;
-	spin_unlock_irqrestore(&vi->lock, flags);
+	virtinput_stop_events(vi);
+	/*
+	 * The device is ready, so it is reset before its queues and vi go,
+	 * as in remove, so that no callback runs on them after.
+	 */
+	virtio_reset_device(vdev);
+	virtinput_detach_bufs(vi);
 err_mt_init_slots:
 	input_free_device(vi->idev);
 err_input_alloc:
@@ -343,17 +468,12 @@ err_init_vq:
 static void virtinput_remove(struct virtio_device *vdev)
 {
 	struct virtio_input *vi = vdev->priv;
-	void *buf;
-	unsigned long flags;
 
-	spin_lock_irqsave(&vi->lock, flags);
-	vi->ready = false;
-	spin_unlock_irqrestore(&vi->lock, flags);
+	virtinput_stop_events(vi);
 
 	input_unregister_device(vi->idev);
 	virtio_reset_device(vdev);
-	while ((buf = virtqueue_detach_unused_buf(vi->sts)) != NULL)
-		kfree(buf);
+	virtinput_detach_bufs(vi);
 	vdev->config->del_vqs(vdev);
 	kfree(vi);
 }
@@ -362,16 +482,11 @@ static void virtinput_remove(struct virtio_device *vdev)
 static int virtinput_freeze(struct virtio_device *vdev)
 {
 	struct virtio_input *vi = vdev->priv;
-	unsigned long flags;
-	void *buf;
 
-	spin_lock_irqsave(&vi->lock, flags);
-	vi->ready = false;
-	spin_unlock_irqrestore(&vi->lock, flags);
+	virtinput_stop_events(vi);
 
 	virtio_reset_device(vdev);
-	while ((buf = virtqueue_detach_unused_buf(vi->sts)) != NULL)
-		kfree(buf);
+	virtinput_detach_bufs(vi);
 	vdev->config->del_vqs(vdev);
 	return 0;
 }
