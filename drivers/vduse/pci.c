@@ -172,6 +172,9 @@ static int vduse_pci_create(struct vduse_guest_dev *dev,
 	struct vduse_dev_config *dc;
 	struct vduse_pci_cmd *cmd;
 
+	/* The proxy creates its devices once, at boot. */
+	if (cfg->ephemeral)
+		return -EOPNOTSUPP;
 	if (cfg->num_queues > p->max_queues)
 		return -EINVAL;
 	if (sizeof(*dc) + cfg->config_size > sizeof(cmd->data))

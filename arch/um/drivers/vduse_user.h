@@ -47,14 +47,14 @@ int uml_vduse_user_open_control(void);
 int uml_vduse_user_create(int control, const char *name, uint32_t device_id,
 			  uint64_t features, uint32_t vq_num, uint32_t vq_align,
 			  const void *config, uint32_t config_size,
-			  uint64_t api_version);
+			  uint64_t api_version, uint32_t flags);
 int uml_vduse_user_destroy(int control, const char *name);
 int uml_vduse_user_open(const char *name);
 int uml_vduse_user_broker_create(int broker, const char *name,
 				 uint32_t device_id, uint64_t features,
 				 uint32_t vq_num, uint32_t vq_align,
 				 const void *config, uint32_t config_size,
-				 uint64_t api_version);
+				 uint64_t api_version, uint32_t flags);
 int uml_vduse_user_broker_destroy(int broker, const char *name);
 int uml_vduse_user_broker_open(int broker, const char *name);
 int uml_vduse_user_broker_resize_log(int broker, const char *name,

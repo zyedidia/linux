@@ -46,6 +46,17 @@ config VDUSE_GUEST_GPU
 	  virtio-gpu device with DRM native context, so that the host's
 	  Mesa drives the GPU through the guest's amdgpu.
 
+config VDUSE_GUEST_INPUT
+	bool "VDUSE virtio-input backend"
+	depends on VDUSE_GUEST && INPUT=y
+	default y
+	help
+	  Export each input device of the guest, such as a USB keyboard or
+	  mouse, to the host as a virtio-input device of its own, which the
+	  guest creates when the device appears and removes when it goes.
+	  The backend is off until vduse_input.prefix=<name> is given, and
+	  needs a host whose VDUSE allows ephemeral virtio-input devices.
+
 config VDUSE_GUEST_PCI
 	bool "VDUSE devices through a VMM's VDUSE proxy"
 	depends on PCI_MSI && 64BIT && !UML

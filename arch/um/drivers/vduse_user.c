@@ -39,12 +39,13 @@ int uml_vduse_user_open_control(void)
 /*
  * The control device creates devices with the API version that was last
  * set on it, so a device of a newer version sets it around its creation.
- * From version 1 on, a device declares its queue groups and address spaces.
+ * From version 1 on, a device declares its queue groups and address spaces,
+ * and from version 2 on it can have flags.
  */
 int uml_vduse_user_create(int control, const char *name, uint32_t device_id,
 			  uint64_t features, uint32_t vq_num, uint32_t vq_align,
 			  const void *config, uint32_t config_size,
-			  uint64_t api_version)
+			  uint64_t api_version, uint32_t flags)
 {
 	uint64_t version_0 = 0;
 	struct vduse_dev_config *cfg;
@@ -67,6 +68,7 @@ int uml_vduse_user_create(int control, const char *name, uint32_t device_id,
 		cfg->ngroups = 1;
 		cfg->nas = 1;
 	}
+	cfg->flags = flags;
 	cfg->config_size = config_size;
 	memcpy(cfg->config, config, config_size);
 
@@ -107,6 +109,9 @@ struct uml_vduse_broker_request {
 	uint32_t config_size;
 	uint32_t api_version;
 	char name[VDUSE_NAME_MAX];
+	/* It comes last, so that a launcher can tell the older layout by size. */
+	uint32_t flags;
+	uint32_t reserved;
 };
 
 static int broker_call(int broker, struct uml_vduse_broker_request *req,
@@ -179,7 +184,7 @@ int uml_vduse_user_broker_create(int broker, const char *name,
 				 uint32_t device_id, uint64_t features,
 				 uint32_t vq_num, uint32_t vq_align,
 				 const void *config, uint32_t config_size,
-				 uint64_t api_version)
+				 uint64_t api_version, uint32_t flags)
 {
 	struct uml_vduse_broker_request req;
 	int err;
@@ -193,6 +198,7 @@ int uml_vduse_user_broker_create(int broker, const char *name,
 	req.vq_align = vq_align;
 	req.config_size = config_size;
 	req.api_version = api_version;
+	req.flags = flags;
 	return broker_call(broker, &req, config, config_size, NULL);
 }
 

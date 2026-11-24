@@ -28,7 +28,12 @@
 
 #endif
 
-#define UM_LAST_SIGNAL_IRQ	64
+/*
+ * Each VDUSE device takes an interrupt for its messages and one for each
+ * queue, and an input guest exports up to 16 devices of 2 queues each by
+ * default, the most that the launcher allows.
+ */
+#define UM_LAST_SIGNAL_IRQ	128
 /* If we have (simulated) PCI MSI, allow 64 more interrupt numbers for it */
 #ifdef CONFIG_PCI_MSI
 #define NR_IRQS			(UM_LAST_SIGNAL_IRQ + 64)

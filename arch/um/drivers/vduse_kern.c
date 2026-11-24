@@ -117,12 +117,16 @@ static int uml_vduse_check_opts(struct vduse_guest_dev *dev)
 	return 0;
 }
 
-/* Shared memory regions need VDUSE API version 2. */
+/*
+ * Shared memory regions and ephemeral devices need VDUSE API version 2, the
+ * only version that relays the driver's configuration writes.
+ */
 static int uml_vduse_create(struct vduse_guest_dev *dev,
 			    const struct vduse_guest_config *cfg, u64 features,
 			    u32 vq_align)
 {
-	u64 api_version = cfg->num_shm ? 2 : 0;
+	u64 api_version = cfg->num_shm || cfg->ephemeral ? 2 : 0;
+	u32 flags = cfg->ephemeral ? VDUSE_DEV_F_EPHEMERAL : 0;
 
 	if (uml_vduse_broker_fd >= 0) {
 		guard(mutex)(&uml_vduse_broker_lock);
@@ -132,19 +136,26 @@ static int uml_vduse_create(struct vduse_guest_dev *dev,
 						    cfg->num_queues, vq_align,
 						    cfg->config,
 						    cfg->config_size,
-						    api_version);
+						    api_version, flags);
 	}
 
+	/*
+	 * Devices can be created at runtime, so the control device, whose API
+	 * version a creation sets and resets, is serialized like the broker.
+	 */
+	guard(mutex)(&uml_vduse_broker_lock);
 	if (uml_vduse_control < 0) {
-		uml_vduse_control = uml_vduse_user_open_control();
-		if (uml_vduse_control < 0)
-			return uml_vduse_control;
+		int fd = uml_vduse_user_open_control();
+
+		if (fd < 0)
+			return fd;
+		uml_vduse_control = fd;
 	}
 
 	return uml_vduse_user_create(uml_vduse_control, vduse_guest_name(dev),
 				     cfg->device_id, features, cfg->num_queues,
 				     vq_align, cfg->config, cfg->config_size,
-				     api_version);
+				     api_version, flags);
 }
 
 static int uml_vduse_destroy(struct vduse_guest_dev *dev)
@@ -155,6 +166,7 @@ static int uml_vduse_destroy(struct vduse_guest_dev *dev)
 						     vduse_guest_name(dev));
 	}
 
+	guard(mutex)(&uml_vduse_broker_lock);
 	return uml_vduse_user_destroy(uml_vduse_control, vduse_guest_name(dev));
 }
 

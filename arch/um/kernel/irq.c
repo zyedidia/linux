@@ -550,7 +550,7 @@ EXPORT_SYMBOL(um_irq_set_cpu);
 
 void um_free_irq(int irq, void *dev)
 {
-	if (WARN(irq < 0 || irq > UM_LAST_SIGNAL_IRQ,
+	if (WARN(irq < 0 || irq >= UM_LAST_SIGNAL_IRQ,
 		 "freeing invalid irq %d", irq))
 		return;
 
@@ -572,7 +572,8 @@ _um_request_irq(int irq, int fd, enum um_irq_type type,
 	if (irq == UM_IRQ_ALLOC) {
 		int i;
 
-		for (i = UM_FIRST_DYN_IRQ; i < NR_IRQS; i++) {
+		/* Only the signal IRQs have a bit in irqs_allocated and a chip. */
+		for (i = UM_FIRST_DYN_IRQ; i < UM_LAST_SIGNAL_IRQ; i++) {
 			if (!test_and_set_bit(i, irqs_allocated)) {
 				irq = i;
 				break;

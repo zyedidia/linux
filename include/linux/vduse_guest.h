@@ -36,7 +36,10 @@ struct vduse_guest_shm_range {
  * of each of the num_queues queues, each a power of 2. Allow_reconnect lets
  * the device take over a device that an earlier guest left in use, and
  * without it setup fails when it finds one. A device with shared memory
- * regions, num_shm of them in shm, cannot reconnect.
+ * regions, num_shm of them in shm, cannot reconnect. An ephemeral device,
+ * which vduse_guest_create() makes at runtime, is removed by the host when
+ * the guest closes it or dies, and is never reconnected, so it keeps its
+ * in-flight log in guest memory rather than in a file on the host.
  */
 struct vduse_guest_config {
 	u32 device_id;
@@ -48,6 +51,7 @@ struct vduse_guest_config {
 	u32 config_size;
 	const struct vduse_guest_shm *shm;
 	u32 num_shm;
+	bool ephemeral;
 };
 
 /*
@@ -82,6 +86,19 @@ extern const struct vduse_guest_backend_ops vduse_guest_wlan_ops;
 extern const struct vduse_guest_backend_ops vduse_guest_net_ops;
 extern const struct vduse_guest_backend_ops vduse_guest_gpu_ops;
 
+/*
+ * Create an ephemeral device named name at runtime, from a context that can
+ * sleep, for a backend whose setup has already run and whose private data
+ * is priv. The ops' setup and release are not used. The device starts like
+ * one created at boot, and fails with -EEXIST if the host has a device with
+ * that name. Destroy stops the backend if it runs, after which the backend
+ * gets no more calls, and closes the device, which the host then removes.
+ */
+struct vduse_guest_dev *
+vduse_guest_create(const char *name, const struct vduse_guest_backend_ops *ops,
+		   void *priv, const struct vduse_guest_config *cfg);
+void vduse_guest_destroy(struct vduse_guest_dev *dev);
+
 const char *vduse_guest_name(struct vduse_guest_dev *dev);
 unsigned int vduse_guest_num_queues(struct vduse_guest_dev *dev);
 u64 vduse_guest_driver_features(struct vduse_guest_dev *dev);
@@ -106,6 +123,7 @@ void vduse_guest_notify_disable(struct vduse_guest_dev *dev,
 bool vduse_guest_notify_enable(struct vduse_guest_dev *dev,
 			       unsigned int index);
 bool vduse_guest_poll(struct vduse_guest_dev *dev, unsigned int index);
+bool vduse_guest_vq_ready(struct vduse_guest_dev *dev, unsigned int index);
 
 /*
  * Copy len bytes at a device address into buf, from the bounce region or the

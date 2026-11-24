@@ -165,9 +165,15 @@ struct vduse_guest_dev {
 	bool reconnect;
 	bool resume;
 
-	/* The in-flight log. */
+	/*
+	 * The in-flight log. An ephemeral device is never reconnected, and
+	 * keeps its log in guest memory.
+	 */
 	void *log;
 	size_t log_size;
+	bool ephemeral;
+	/* Set once the device is released, under vduse_guest_devices_lock. */
+	bool released;
 
 	/* Regions of the IOVA space mapped into the guest, under map_lock. */
 	struct list_head regions;
@@ -214,8 +220,12 @@ static int vduse_guest_nr_args;
 static LIST_HEAD(vduse_guest_hosts);
 static DEFINE_MUTEX(vduse_guest_hosts_lock);
 
-/* The devices that were created, which is fixed after boot. */
+/*
+ * The devices that were created, at boot or at runtime, under
+ * vduse_guest_devices_lock.
+ */
 static LIST_HEAD(vduse_guest_devices);
+static DEFINE_MUTEX(vduse_guest_devices_lock);
 
 const char *vduse_guest_name(struct vduse_guest_dev *dev)
 {
@@ -747,6 +757,15 @@ int vduse_guest_shm_reg_bar(struct vduse_guest_dev *dev, struct pci_dev *pdev,
 }
 
 /*
+ * Whether the driver made a queue ready when it started the device. The
+ * rings of a queue that is not ready are not mapped.
+ */
+bool vduse_guest_vq_ready(struct vduse_guest_dev *dev, unsigned int index)
+{
+	return READ_ONCE(dev->vqs[index].ready);
+}
+
+/*
  * Wait for the driver to make more buffers available, with notifications
  * still disabled, for up to the device's poll time or until the CPU is
  * needed. Return whether it did. Each kick that this saves costs the host a
@@ -1162,7 +1181,7 @@ void vduse_guest_kick(struct vduse_guest_dev *dev, unsigned int index,
 		atomic64_add(count, &vq->stats.dropped_kicks);
 }
 
-static u64 __init vduse_guest_features(const struct vduse_guest_config *cfg)
+static u64 vduse_guest_features(const struct vduse_guest_config *cfg)
 {
 	return cfg->features | BIT_ULL(VIRTIO_F_VERSION_1) |
 	       BIT_ULL(VIRTIO_F_ACCESS_PLATFORM) |
@@ -1172,17 +1191,18 @@ static u64 __init vduse_guest_features(const struct vduse_guest_config *cfg)
 
 /*
  * Create the host device. A device with the same name that no process opens
- * and no driver uses is destroyed and created again. Returns 1 for one that
- * is still in use, to reconnect to.
+ * and no driver uses is destroyed and created again, except that an
+ * ephemeral device fails with -EEXIST. Returns 1 for one that is still in
+ * use, to reconnect to.
  */
-static int __init vduse_guest_create_host(struct vduse_guest_dev *dev,
+static int vduse_guest_create_host(struct vduse_guest_dev *dev,
 					  const struct vduse_guest_config *cfg)
 {
 	u64 features = vduse_guest_features(cfg);
 	int err;
 
 	err = dev->hops->create(dev, cfg, features, PAGE_SIZE);
-	if (err != -EEXIST)
+	if (err != -EEXIST || dev->ephemeral)
 		return err;
 
 	err = dev->hops->destroy(dev);
@@ -1200,7 +1220,7 @@ static int __init vduse_guest_create_host(struct vduse_guest_dev *dev,
  * report the device type or configuration space, so those are assumed to be
  * the same.
  */
-static int __init vduse_guest_check_reconnect(struct vduse_guest_dev *dev,
+static int vduse_guest_check_reconnect(struct vduse_guest_dev *dev,
 					      u64 offered)
 {
 	struct vduse_guest_vq_info info;
@@ -1242,7 +1262,7 @@ mismatch:
  * Each queue's area is checked only after the areas before it have matched,
  * since a different size would move every area after it.
  */
-static bool __init vduse_guest_log_matches(struct vduse_guest_dev *dev,
+static bool vduse_guest_log_matches(struct vduse_guest_dev *dev,
 					   u64 node_dev, u64 node_ino)
 {
 	struct vduse_guest_log_header *hdr = dev->log;
@@ -1265,24 +1285,28 @@ static bool __init vduse_guest_log_matches(struct vduse_guest_dev *dev,
  * needs the log of the earlier guest, since without it the requests that
  * guest left outstanding cannot be found.
  */
-static int __init vduse_guest_open_log(struct vduse_guest_dev *dev)
+static int vduse_guest_open_log(struct vduse_guest_dev *dev)
 {
 	struct vduse_guest_log_header *hdr;
-	u64 node_dev, node_ino;
+	u64 node_dev = 0, node_ino = 0;
 	size_t offset;
 	unsigned int i;
 	int err;
-
-	err = dev->hops->node_id(dev, &node_dev, &node_ino);
-	if (err)
-		return err;
 
 	dev->log_size = sizeof(*hdr);
 	for (i = 0; i < dev->num_queues; i++)
 		dev->log_size += vduse_guest_log_queue_size(&dev->vqs[i]);
 
-	err = dev->hops->map_log(dev, dev->log_size, !dev->reconnect,
-				 &dev->log);
+	if (dev->ephemeral) {
+		dev->log = kvzalloc(dev->log_size, GFP_KERNEL);
+		err = dev->log ? 0 : -ENOMEM;
+	} else {
+		err = dev->hops->node_id(dev, &node_dev, &node_ino);
+		if (err)
+			return err;
+		err = dev->hops->map_log(dev, dev->log_size, !dev->reconnect,
+					 &dev->log);
+	}
 	if (err == -EINVAL) {
 		pr_err("%s: the in-flight log does not describe this device\n",
 		       dev->name);
@@ -1318,13 +1342,15 @@ static int __init vduse_guest_open_log(struct vduse_guest_dev *dev)
 	return 0;
 }
 
-static void __init vduse_guest_close_log(struct vduse_guest_dev *dev)
+static void vduse_guest_close_log(struct vduse_guest_dev *dev)
 {
 	unsigned int i;
 
 	for (i = 0; i < dev->num_queues; i++)
 		dev->vqs[i].log = NULL;
-	if (dev->log)
+	if (dev->ephemeral)
+		kvfree(dev->log);
+	else if (dev->log)
 		dev->hops->unmap_log(dev, dev->log, dev->log_size);
 	dev->log = NULL;
 }
@@ -1336,7 +1362,7 @@ static void vduse_guest_close_vqs(struct vduse_guest_dev *dev, unsigned int n)
 }
 
 /* A reconnecting guest keeps the sizes that the device already has. */
-static int __init vduse_guest_open_vqs(struct vduse_guest_dev *dev)
+static int vduse_guest_open_vqs(struct vduse_guest_dev *dev)
 {
 	unsigned int i;
 	int err;
@@ -1377,24 +1403,24 @@ vduse_guest_find_backend(const char *type)
 	return NULL;
 }
 
-static int __init vduse_guest_setup(struct vduse_guest_dev *dev)
+/*
+ * Create the device that a backend described, or reconnect to it, and start
+ * taking its messages.
+ */
+static int vduse_guest_init_dev(struct vduse_guest_dev *dev,
+				const struct vduse_guest_config *config)
 {
-	struct vduse_guest_config cfg = {};
+	struct vduse_guest_config cfg = *config;
 	unsigned int i;
 	int err;
-
-	dev->ops = vduse_guest_find_backend(dev->type);
-	if (!dev->ops)
-		return -ENODEV;
-
-	dev->priv = dev->ops->setup(dev, dev->opts, &cfg);
-	if (IS_ERR(dev->priv))
-		return PTR_ERR(dev->priv);
 
 	if (!cfg.num_queues || !cfg.queue_sizes)
 		return -EINVAL;
 	if (cfg.num_shm && (cfg.allow_reconnect || !dev->hops->shm_setup))
 		return -EINVAL;
+	if (cfg.ephemeral && (cfg.allow_reconnect || cfg.num_shm))
+		return -EINVAL;
+	dev->ephemeral = cfg.ephemeral;
 	for (i = 0; i < cfg.num_queues; i++)
 		if (!is_power_of_2(cfg.queue_sizes[i]))
 			return -EINVAL;
@@ -1472,10 +1498,32 @@ static int __init vduse_guest_setup(struct vduse_guest_dev *dev)
 close:
 	vduse_guest_close_log(dev);
 	dev->hops->close(dev);
+	/* VDUSE removes an ephemeral device once it is closed. */
+	if (dev->ephemeral)
+		return err;
 destroy:
 	if (!dev->reconnect)
 		dev->hops->destroy(dev);
 	return err;
+}
+
+static int __init vduse_guest_setup(struct vduse_guest_dev *dev)
+{
+	struct vduse_guest_config cfg = {};
+
+	dev->ops = vduse_guest_find_backend(dev->type);
+	if (!dev->ops)
+		return -ENODEV;
+
+	dev->priv = dev->ops->setup(dev, dev->opts, &cfg);
+	if (IS_ERR(dev->priv))
+		return PTR_ERR(dev->priv);
+
+	/* Only vduse_guest_create() makes ephemeral devices. */
+	if (cfg.ephemeral)
+		return -EINVAL;
+
+	return vduse_guest_init_dev(dev, &cfg);
 }
 
 /* Take the transport's own options and the host's out of the backend's. */
@@ -1517,6 +1565,21 @@ static int __init vduse_guest_parse_opts(struct vduse_guest_dev *dev,
 	return dev->hops->check_opts(dev);
 }
 
+static struct vduse_guest_dev *vduse_guest_alloc_dev(void)
+{
+	struct vduse_guest_dev *dev = kzalloc_obj(*dev);
+
+	if (!dev)
+		return NULL;
+
+	INIT_LIST_HEAD(&dev->regions);
+	mutex_init(&dev->map_lock);
+	mutex_init(&dev->umem_lock);
+	INIT_WORK(&dev->msg_work, vduse_guest_msg_work);
+	init_waitqueue_head(&dev->shm_faults_wq);
+	return dev;
+}
+
 /* Add a device given as <type>,<name>[,<options>]. */
 static void __init vduse_guest_add(const char *arg)
 {
@@ -1525,15 +1588,9 @@ static void __init vduse_guest_add(const char *arg)
 	char *sep;
 	int err;
 
-	dev = kzalloc_obj(*dev);
+	dev = vduse_guest_alloc_dev();
 	if (!dev)
 		return;
-
-	INIT_LIST_HEAD(&dev->regions);
-	mutex_init(&dev->map_lock);
-	mutex_init(&dev->umem_lock);
-	INIT_WORK(&dev->msg_work, vduse_guest_msg_work);
-	init_waitqueue_head(&dev->shm_faults_wq);
 
 	dev->type = kstrdup(arg, GFP_KERNEL);
 	if (!dev->type)
@@ -1580,7 +1637,8 @@ static void __init vduse_guest_add(const char *arg)
 		goto free_host;
 	}
 
-	list_add_tail(&dev->list, &vduse_guest_devices);
+	scoped_guard(mutex, &vduse_guest_devices_lock)
+		list_add_tail(&dev->list, &vduse_guest_devices);
 	return;
 
 free_host:
@@ -1719,8 +1777,11 @@ static int __maybe_unused vduse_guest_proc_show(struct seq_file *m, void *v)
 {
 	struct vduse_guest_dev *dev;
 
-	list_for_each_entry(dev, &vduse_guest_devices, list)
-		vduse_guest_show_device(m, dev);
+	guard(mutex)(&vduse_guest_devices_lock);
+	list_for_each_entry(dev, &vduse_guest_devices, list) {
+		if (!dev->released)
+			vduse_guest_show_device(m, dev);
+	}
 
 	return 0;
 }
@@ -1729,10 +1790,14 @@ static int __maybe_unused vduse_guest_proc_show(struct seq_file *m, void *v)
  * Stop the backend, which then makes no more calls on the queues, disconnect
  * from the device and destroy it on the host. A device that is still on the
  * host's vDPA bus cannot be destroyed, and the next guest reconnects to it.
+ * The host removes an ephemeral device itself once it is closed. This runs
+ * under vduse_guest_devices_lock, once for each device.
  */
 static void vduse_guest_release(struct vduse_guest_dev *dev)
 {
 	int err;
+
+	dev->released = true;
 
 	/* Once messages are off, none can start the backend again. */
 	dev->hops->disable_msgs(dev);
@@ -1746,6 +1811,12 @@ static void vduse_guest_release(struct vduse_guest_dev *dev)
 	dev->hops->close(dev);
 	/* Closing the device made VDUSE drop its pins on these pages. */
 	vduse_guest_free_umem(dev);
+
+	if (dev->ephemeral) {
+		vduse_guest_close_log(dev);
+		pr_info("%s: closed the device\n", dev->name);
+		return;
+	}
 
 	/* A device still on the bus keeps its log for the next guest. */
 	err = dev->hops->destroy(dev);
@@ -1766,8 +1837,11 @@ static int vduse_guest_reboot(struct notifier_block *nb, unsigned long code,
 {
 	struct vduse_guest_dev *dev;
 
-	list_for_each_entry(dev, &vduse_guest_devices, list)
-		vduse_guest_release(dev);
+	guard(mutex)(&vduse_guest_devices_lock);
+	list_for_each_entry(dev, &vduse_guest_devices, list) {
+		if (!dev->released)
+			vduse_guest_release(dev);
+	}
 
 	return NOTIFY_DONE;
 }
@@ -1776,12 +1850,77 @@ static struct notifier_block vduse_guest_reboot_notifier = {
 	.notifier_call = vduse_guest_reboot,
 };
 
+struct vduse_guest_dev *
+vduse_guest_create(const char *name, const struct vduse_guest_backend_ops *ops,
+		   void *priv, const struct vduse_guest_config *cfg)
+{
+	struct vduse_guest_host *host;
+	struct vduse_guest_dev *dev;
+	int err;
+
+	if (!cfg->ephemeral)
+		return ERR_PTR(-EINVAL);
+
+	host = vduse_guest_find_host(name);
+	if (!host)
+		return ERR_PTR(-ENODEV);
+
+	dev = vduse_guest_alloc_dev();
+	if (!dev)
+		return ERR_PTR(-ENOMEM);
+
+	err = -ENOMEM;
+	dev->type = kstrdup(ops->type, GFP_KERNEL);
+	dev->name = kstrdup(name, GFP_KERNEL);
+	dev->opts = kstrdup("", GFP_KERNEL);
+	if (!dev->type || !dev->name || !dev->opts)
+		goto free;
+
+	dev->ops = ops;
+	dev->priv = priv;
+	dev->hops = host->ops;
+	err = dev->hops->alloc(dev, host);
+	if (err)
+		goto free;
+
+	err = vduse_guest_init_dev(dev, cfg);
+	if (err)
+		goto free_host;
+
+	scoped_guard(mutex, &vduse_guest_devices_lock)
+		list_add_tail(&dev->list, &vduse_guest_devices);
+	return dev;
+
+free_host:
+	dev->hops->free(dev);
+free:
+	kfree(dev->opts);
+	kfree(dev->vqs);
+	kfree(dev->name);
+	kfree(dev->type);
+	kfree(dev);
+	return ERR_PTR(err);
+}
+
+void vduse_guest_destroy(struct vduse_guest_dev *dev)
+{
+	scoped_guard(mutex, &vduse_guest_devices_lock) {
+		if (!dev->released)
+			vduse_guest_release(dev);
+		list_del(&dev->list);
+	}
+
+	dev->hops->free(dev);
+	kfree(dev->opts);
+	kfree(dev->vqs);
+	kfree(dev->name);
+	kfree(dev->type);
+	kfree(dev);
+}
+
 static int __init vduse_guest_init(void)
 {
 	int i;
-
-	if (!vduse_guest_nr_args)
-		return 0;
 
 	for (i = 0; i < vduse_guest_nr_args; i++)
 		vduse_guest_add(vduse_guest_args[i]);
