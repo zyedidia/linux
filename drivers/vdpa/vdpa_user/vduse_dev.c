@@ -34,6 +34,7 @@
 #include <linux/mm.h>
 #include <linux/shmem_fs.h>
 #include <linux/hugetlb.h>
+#include <linux/ratelimit.h>
 #include <uapi/linux/vduse.h>
 #include <uapi/linux/vdpa.h>
 #include <uapi/linux/virtio_config.h>
@@ -58,9 +59,18 @@
 #define VDUSE_MSG_DEFAULT_TIMEOUT 30
 #define VDUSE_EPHEMERAL_MSG_TIMEOUT 5
 /*
- * The host driver allocates each ring at its largest size, and an input
- * device's queues need few entries.
+ * The configuration interrupts that an ephemeral device may raise each
+ * second, each of which a driver such as virtio_blk answers with a uevent.
  */
+#define VDUSE_EPHEMERAL_CONFIG_IRQS 10
+/* The feature bits that belong to the device type rather than the transport. */
+#define VDUSE_DEVICE_FEATURES (GENMASK_ULL(23, 0) | GENMASK_ULL(63, 50))
+/*
+ * The host driver allocates each ring at its largest size, and the queues
+ * of an input or a USB disk need few entries. A disk's request without an
+ * indirect table takes at least three.
+ */
+#define VDUSE_EPHEMERAL_MIN_VQ_SIZE 4
 #define VDUSE_EPHEMERAL_MAX_VQ_SIZE 256
 #define VDUSE_MAX_SHM 8
 #define VDUSE_MAX_SHM_SIZE (1ULL << 40)
@@ -250,6 +260,8 @@ struct vduse_dev {
 	bool ready_announced;
 	/* The device holds one of the nr_ephemeral slots, under vduse_lock. */
 	bool counted;
+	/* Bounds the configuration interrupts of an ephemeral device. */
+	struct ratelimit_state config_irq_rs;
 	u64 api_version;
 	u64 device_features;
 	u64 driver_features;
@@ -1020,11 +1032,20 @@ static u32 vduse_vdpa_get_vendor_id(struct vdpa_device *vdpa)
 	return dev->vendor_id;
 }
 
+/*
+ * A broken device, whose messages fail, such as an ephemeral one whose file
+ * is released, needs a reset until the driver has reset it, which tells a
+ * driver such as virtio_blk to stop waiting for its requests. A reset
+ * device reports 0, as virtio_dev_remove() expects.
+ */
 static u8 vduse_vdpa_get_status(struct vdpa_device *vdpa)
 {
 	struct vduse_dev *dev = vdpa_to_vduse(vdpa);
+	u8 status = dev->status;
 
-	return dev->status;
+	if (status && READ_ONCE(dev->broken))
+		status |= VIRTIO_CONFIG_S_NEEDS_RESET;
+	return status;
 }
 
 static void vduse_vdpa_set_status(struct vdpa_device *vdpa, u8 status)
@@ -2589,6 +2610,10 @@ static long vduse_dev_ioctl(struct file *file, unsigned int cmd,
 		break;
 	}
 	case VDUSE_DEV_INJECT_CONFIG_IRQ:
+		ret = -EBUSY;
+		if ((dev->flags & VDUSE_DEV_F_EPHEMERAL) &&
+		    !__ratelimit(&dev->config_irq_rs))
+			break;
 		ret = vduse_dev_queue_irq_work(dev, &dev->inject, IRQ_UNBOUND);
 		break;
 	case VDUSE_VQ_SETUP: {
@@ -2620,7 +2645,8 @@ static long vduse_dev_ioctl(struct file *file, unsigned int cmd,
 			break;
 
 		if ((dev->flags & VDUSE_DEV_F_EPHEMERAL) &&
-		    config.max_size > VDUSE_EPHEMERAL_MAX_VQ_SIZE)
+		    (config.max_size < VDUSE_EPHEMERAL_MIN_VQ_SIZE ||
+		     config.max_size > VDUSE_EPHEMERAL_MAX_VQ_SIZE))
 			break;
 
 		index = array_index_nospec(config.index, dev->vq_num);
@@ -3323,6 +3349,33 @@ static bool features_is_valid(struct vduse_dev_config *config)
 	return true;
 }
 
+/*
+ * An ephemeral device offers only the device features whose configuration
+ * its host driver parses the least of. A block device leaves out the
+ * geometry, topology, discard, zoned and multiqueue features, and the
+ * segment size limit, which the block layer warns about when it is too
+ * small.
+ */
+static bool ephemeral_features_valid(struct vduse_dev_config *config)
+{
+	u64 allowed;
+
+	switch (config->device_id) {
+	case VIRTIO_ID_INPUT:
+		allowed = 0;
+		break;
+	case VIRTIO_ID_BLOCK:
+		allowed = BIT_ULL(VIRTIO_BLK_F_SEG_MAX) |
+			  BIT_ULL(VIRTIO_BLK_F_RO) |
+			  BIT_ULL(VIRTIO_BLK_F_BLK_SIZE) |
+			  BIT_ULL(VIRTIO_BLK_F_FLUSH);
+		break;
+	default:
+		return false;
+	}
+	return !(config->features & VDUSE_DEVICE_FEATURES & ~allowed);
+}
+
 static bool vduse_validate_config(struct vduse_dev_config *config,
 				  u64 api_version)
 {
@@ -3340,12 +3393,15 @@ static bool vduse_validate_config(struct vduse_dev_config *config,
 
 	/*
 	 * An input device must disappear with its creator, so that a key it
-	 * holds down is released, and only an input device, which needs
-	 * CAP_SYS_ADMIN, may be ephemeral, so that unprivileged creators
-	 * cannot take the max_ephemeral slots.
+	 * holds down is released. Only an input or block device may be
+	 * ephemeral, and its creator needs CAP_SYS_ADMIN, so that unprivileged
+	 * creators cannot take the max_ephemeral slots.
 	 */
-	if ((config->device_id == VIRTIO_ID_INPUT) !=
-	    !!(config->flags & VDUSE_DEV_F_EPHEMERAL))
+	if (config->device_id == VIRTIO_ID_INPUT &&
+	    !(config->flags & VDUSE_DEV_F_EPHEMERAL))
+		return false;
+	if ((config->flags & VDUSE_DEV_F_EPHEMERAL) &&
+	    !ephemeral_features_valid(config))
 		return false;
 
 	if (api_version >= VDUSE_API_VERSION_1) {
@@ -3485,11 +3541,13 @@ static int vduse_create_dev(struct file *file, struct vduse_dev_config *config,
 	ret = -EPERM;
 	/*
 	 * An input device types into the host's session, as /dev/uinput
-	 * does, which only root may open. The creator is the process that
-	 * opened the control device, so that a launcher that opens it as root
-	 * can hand it to an unprivileged creator.
+	 * does, which only root may open, and an ephemeral device takes one
+	 * of the max_ephemeral slots. The creator is the process that opened
+	 * the control device, so that a launcher that opens it as root can
+	 * hand it to an unprivileged creator.
 	 */
-	if (config->device_id == VIRTIO_ID_INPUT &&
+	if ((config->device_id == VIRTIO_ID_INPUT ||
+	     (config->flags & VDUSE_DEV_F_EPHEMERAL)) &&
 	    !file_ns_capable(file, &init_user_ns, CAP_SYS_ADMIN))
 		goto err;
 	if ((config->device_id == VIRTIO_ID_NET ||
@@ -3558,6 +3616,9 @@ static int vduse_create_dev(struct file *file, struct vduse_dev_config *config,
 	 */
 	dev->msg_timeout = (config->flags & VDUSE_DEV_F_EPHEMERAL) ?
 			   VDUSE_EPHEMERAL_MSG_TIMEOUT : VDUSE_MSG_DEFAULT_TIMEOUT;
+	ratelimit_state_init(&dev->config_irq_rs, HZ,
+			     VDUSE_EPHEMERAL_CONFIG_IRQS);
+	ratelimit_set_flags(&dev->config_irq_rs, RATELIMIT_MSG_ON_RELEASE);
 	dev->dev = device_create_with_groups(&vduse_class, NULL,
 				MKDEV(MAJOR(vduse_major), dev->minor),
 				dev, vduse_dev_groups, "%s", config->name);
