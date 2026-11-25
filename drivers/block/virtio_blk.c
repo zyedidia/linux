@@ -83,6 +83,10 @@ struct virtio_blk {
 
 	/* For zoned device */
 	unsigned int zone_sectors;
+
+	/* Whether virtblk_kill() has failed every request, under kill_lock. */
+	struct mutex kill_lock;
+	bool killed;
 };
 
 struct virtblk_req {
@@ -900,8 +904,24 @@ static ssize_t serial_show(struct device *dev,
 
 	buf[VIRTIO_BLK_ID_BYTES] = '\0';
 	err = virtblk_get_id(disk, buf);
-	if (!err)
-		return strlen(buf);
+	if (!err) {
+		size_t i, len = strlen(buf);
+
+		/*
+		 * The device chooses the serial, which udev puts in
+		 * newline-separated properties and in device names, so
+		 * control characters, bytes outside ASCII and slashes are
+		 * replaced, and the printable ASCII that other devices
+		 * report stays.
+		 */
+		for (i = 0; i < len; i++) {
+			unsigned char c = buf[i];
+
+			if (c < ' ' || c >= 0x7f || c == '/')
+				buf[i] = '_';
+		}
+		return len;
+	}
 
 	if (err == -EIO) /* Unsupported? Make it empty. */
 		return 0;
@@ -922,6 +942,12 @@ static void virtblk_update_capacity(struct virtio_blk *vblk, bool resize)
 
 	/* Host must always specify the capacity. */
 	virtio_cread(vdev, struct virtio_blk_config, capacity, &capacity);
+	/* The disk's size in bytes must fit in a loff_t. */
+	if (capacity > (u64)LLONG_MAX >> SECTOR_SHIFT) {
+		dev_warn(&vdev->dev, "capacity %llu is too large, using 0\n",
+			 capacity);
+		capacity = 0;
+	}
 
 	nblocks = DIV_ROUND_UP_ULL(capacity, queue_logical_block_size(q) >> 9);
 
@@ -1231,6 +1257,73 @@ static int virtblk_poll(struct blk_mq_hw_ctx *hctx, struct io_comp_batch *iob)
 	return found;
 }
 
+/*
+ * Whether the device has failed and needs a reset, such as a VDUSE device
+ * whose server has exited, which will never complete its requests.
+ */
+static bool virtblk_needs_reset(struct virtio_blk *vblk)
+{
+	struct virtio_device *vdev = vblk->vdev;
+
+	return vdev->config->get_status(vdev) & VIRTIO_CONFIG_S_NEEDS_RESET;
+}
+
+/*
+ * Fail every request of a device that needs a reset, once. The broken
+ * virtqueues refuse new requests, the quiesced queue keeps queue_rq() from
+ * running while the device's buffers are detached, and the detach unmaps
+ * each buffer before its request fails. Requests that waited for room in a
+ * full virtqueue then go to the broken one and fail at once.
+ */
+static void virtblk_kill(struct virtio_blk *vblk)
+{
+	struct request_queue *q = vblk->disk->queue;
+	struct virtblk_req *vbr;
+	unsigned long flags;
+	int i;
+
+	mutex_lock(&vblk->kill_lock);
+	/* A restore that failed leaves no virtqueues to kill. */
+	if (vblk->killed || !vblk->vqs) {
+		mutex_unlock(&vblk->kill_lock);
+		return;
+	}
+	vblk->killed = true;
+	dev_warn(&vblk->vdev->dev, "failing the requests of a device that needs a reset\n");
+
+	virtio_break_device(vblk->vdev);
+	blk_mq_quiesce_queue(q);
+	virtio_reset_device(vblk->vdev);
+	for (i = 0; i < vblk->num_vqs; i++) {
+		spin_lock_irqsave(&vblk->vqs[i].lock, flags);
+		while ((vbr = virtqueue_detach_unused_buf(vblk->vqs[i].vq))) {
+			*((u8 *)&vbr->in_hdr + vbr->in_hdr_len - 1) =
+				VIRTIO_BLK_S_IOERR;
+			blk_mq_complete_request(blk_mq_rq_from_pdu(vbr));
+		}
+		spin_unlock_irqrestore(&vblk->vqs[i].lock, flags);
+	}
+	blk_mq_unquiesce_queue(q);
+	blk_mq_start_stopped_hw_queues(q, true);
+	mutex_unlock(&vblk->kill_lock);
+}
+
+/*
+ * A request that times out on a device that needs a reset fails with all the
+ * others, so that a probe, a removal or a suspend that waits for it ends.
+ * One on a working device waits on.
+ */
+static enum blk_eh_timer_return virtblk_timeout(struct request *req)
+{
+	struct virtio_blk *vblk = req->q->queuedata;
+
+	if (!virtblk_needs_reset(vblk))
+		return BLK_EH_RESET_TIMER;
+	virtblk_kill(vblk);
+	return blk_mq_rq_state(req) == MQ_RQ_IN_FLIGHT ? BLK_EH_RESET_TIMER :
+							  BLK_EH_DONE;
+}
+
 static const struct blk_mq_ops virtio_mq_ops = {
 	.queue_rq	= virtio_queue_rq,
 	.queue_rqs	= virtio_queue_rqs,
@@ -1238,6 +1331,7 @@ static const struct blk_mq_ops virtio_mq_ops = {
 	.complete	= virtblk_request_done,
 	.map_queues	= virtblk_map_queues,
 	.poll		= virtblk_poll,
+	.timeout	= virtblk_timeout,
 };
 
 static unsigned int virtblk_queue_depth;
@@ -1249,6 +1343,7 @@ static int virtblk_read_limits(struct virtio_blk *vblk,
 	struct virtio_device *vdev = vblk->vdev;
 	u32 v, max_size, sg_elems, opt_io_size;
 	u32 max_discard_segs = 0;
+	int i;
 	u32 discard_granularity = 0;
 	u16 min_io_size;
 	u8 physical_block_exp, alignment_offset;
@@ -1266,6 +1361,14 @@ static int virtblk_read_limits(struct virtio_blk *vblk,
 
 	/* Prevent integer overflows and honor max vq size */
 	sg_elems = min_t(u32, sg_elems, VIRTIO_BLK_MAX_SG_ELEMS - 2);
+	/*
+	 * A request without an indirect table, which is also the fallback
+	 * when one cannot be allocated, takes a descriptor for each segment,
+	 * the header and the status, and must fit in the smallest ring.
+	 */
+	for (i = 0; i < vblk->num_vqs; i++)
+		sg_elems = max_t(int, 1, min_t(int, sg_elems,
+				 virtqueue_get_vring_size(vblk->vqs[i].vq) - 2));
 
 	/* We can handle whatever the host told us to handle. */
 	lim->max_segments = sg_elems;
@@ -1464,6 +1567,8 @@ static int virtblk_probe(struct virtio_device *vdev)
 	}
 
 	mutex_init(&vblk->vdev_mutex);
+	mutex_init(&vblk->kill_lock);
+	vblk->killed = false;
 
 	vblk->vdev = vdev;
 
@@ -1568,6 +1673,13 @@ static void virtblk_remove(struct virtio_device *vdev)
 	/* Make sure no work handler is accessing the device. */
 	flush_work(&vblk->config_work);
 
+	/*
+	 * del_gendisk() writes dirty data back and waits for it, which a
+	 * device that needs a reset never completes.
+	 */
+	if (virtblk_needs_reset(vblk))
+		virtblk_kill(vblk);
+
 	del_gendisk(vblk->disk);
 	blk_mq_free_tag_set(&vblk->tag_set);
 
@@ -1598,6 +1710,10 @@ static int virtblk_freeze_priv(struct virtio_device *vdev)
 	blk_mq_quiesce_queue_nowait(q);
 	blk_mq_unfreeze_queue(q, memflags);
 
+	/* A kill that failed the last requests may still use the vqs. */
+	mutex_lock(&vblk->kill_lock);
+	mutex_unlock(&vblk->kill_lock);
+
 	/* Ensure we don't receive any more interrupts */
 	virtio_reset_device(vdev);
 
@@ -1624,6 +1740,11 @@ static int virtblk_restore_priv(struct virtio_device *vdev)
 	ret = init_vq(vdev->priv);
 	if (ret)
 		return ret;
+
+	/* The new vqs can be killed again. */
+	mutex_lock(&vblk->kill_lock);
+	vblk->killed = false;
+	mutex_unlock(&vblk->kill_lock);
 
 	virtio_device_ready(vdev);
 	blk_mq_unquiesce_queue(vblk->disk->queue);
