@@ -6,4 +6,5 @@ vduse_guest-$(CONFIG_VDUSE_GUEST_WLAN) += wlan.o
 vduse_guest-$(CONFIG_VDUSE_GUEST_NET) += net.o
 vduse_guest-$(CONFIG_VDUSE_GUEST_GPU) += gpu.o amdgpu.o gpu_display.o
 vduse_guest-$(CONFIG_VDUSE_GUEST_INPUT) += input.o
+vduse_guest-$(CONFIG_VDUSE_GUEST_STORAGE) += storage.o
 vduse_guest-$(CONFIG_VDUSE_GUEST_PCI) += pci.o

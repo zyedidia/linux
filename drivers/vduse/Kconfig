@@ -57,6 +57,17 @@ config VDUSE_GUEST_INPUT
 	  The backend is off until vduse_input.prefix=<name> is given, and
 	  needs a host whose VDUSE allows ephemeral virtio-input devices.
 
+config VDUSE_GUEST_STORAGE
+	bool "VDUSE backend for USB disks"
+	depends on VDUSE_GUEST_BLK
+	default y
+	help
+	  Export each USB disk of the guest, such as a USB stick, to the
+	  host as a virtio-blk device of its own, which the guest creates
+	  when the disk appears and removes when it goes. The backend is
+	  off until vduse_storage.prefix=<name> is given, and needs a host
+	  whose VDUSE allows ephemeral virtio-blk devices.
+
 config VDUSE_GUEST_PCI
 	bool "VDUSE devices through a VMM's VDUSE proxy"
 	depends on PCI_MSI && 64BIT && !UML
