@@ -63,10 +63,13 @@ config VDUSE_GUEST_STORAGE
 	default y
 	help
 	  Export each USB disk of the guest, such as a USB stick, to the
-	  host as a virtio-blk device of its own, which the guest creates
-	  when the disk appears and removes when it goes. The backend is
-	  off until vduse_storage.prefix=<name> is given, and needs a host
-	  whose VDUSE allows ephemeral virtio-blk devices.
+	  host as a virtio-blk device of its own, or with
+	  vduse_storage.fs_prefix=<name> the file system on each of its
+	  partitions as a virtio-fs device, which the guest creates when the
+	  disk appears and removes when it goes. The backend is off until
+	  vduse_storage.prefix=<name> or vduse_storage.fs_prefix=<name> is
+	  given, and needs a host whose VDUSE allows ephemeral virtio-blk or
+	  virtio-fs devices.
 
 config VDUSE_GUEST_PCI
 	bool "VDUSE devices through a VMM's VDUSE proxy"

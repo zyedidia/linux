@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0
 
 /*
- * Export each USB disk of the guest, such as a USB stick behind a
- * passed-through xHCI controller, to the host as a virtio-blk device of its
- * own. A class interface on the block class sees each whole disk with a USB
- * device among its parents as it is added, and the backend creates an
- * ephemeral VDUSE device for it at runtime, named <prefix>.disk<n>, which
- * the virtio-blk backend serves from the open disk. The guest's usb-storage,
- * uas, SCSI and sd drivers parse what the device sends. The capacity is
- * polled, after a brief open of a removable disk that makes sd look for a
- * new medium, so that the host sees a card reader's medium come and go.
- * The VDUSE device is closed when the disk goes, and the host removes it
- * when the guest closes it or dies.
+ * Export the USB disks of the guest, such as USB sticks behind a
+ * passed-through xHCI controller, to the host. A class interface on the
+ * block class sees each disk and partition with a USB device among its
+ * parents as it is added, and the backend creates an ephemeral VDUSE device
+ * for it at runtime. The guest's usb-storage, uas, SCSI and sd drivers parse
+ * what the device sends.
+ *
+ * With vduse_storage.prefix, each whole disk becomes a virtio-blk device,
+ * <prefix>.disk<n>, which the virtio-blk backend serves from the open disk.
+ * With vduse_storage.fs_prefix instead, the guest mounts the file system of
+ * each partition, or of a whole disk without partitions, privately, and
+ * each becomes a virtio-fs device, <prefix>.fs<n>, with its name as its tag,
+ * which the virtio-fs backend serves, so that the guest's file system
+ * drivers parse the disk too.
+ *
+ * The capacity is polled, after a brief open of a removable disk that makes
+ * sd look for a new medium, so that the host sees a card reader's medium
+ * come and go. The VDUSE device is closed when the disk goes, and the host
+ * removes it when the guest closes it or dies.
  */
 
 #define pr_fmt(fmt) "vduse-guest-storage: " fmt
@@ -20,6 +28,7 @@
 #include <linux/blkdev.h>
 #include <linux/device.h>
 #include <linux/err.h>
+#include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/list.h>
 #include <linux/moduleparam.h>
@@ -31,6 +40,7 @@
 #include <linux/workqueue.h>
 
 #include "blk.h"
+#include "fs.h"
 
 #undef MODULE_PARAM_PREFIX
 #define MODULE_PARAM_PREFIX "vduse_storage."
@@ -42,7 +52,18 @@
 
 static char *vst_prefix;
 module_param_named(prefix, vst_prefix, charp, 0444);
-MODULE_PARM_DESC(prefix, "Export USB disks as VDUSE devices named <prefix>.disk<n>");
+MODULE_PARM_DESC(prefix, "Export USB disks as virtio-blk devices named <prefix>.disk<n>");
+
+static char *vst_fs_prefix;
+module_param_named(fs_prefix, vst_fs_prefix, charp, 0444);
+MODULE_PARM_DESC(fs_prefix, "Export the file systems of USB disks as virtio-fs devices named <prefix>.fs<n>");
+
+/* Whether the file systems are exported, and the prefix in use. */
+static bool vst_fs;
+static const char *vst_name_prefix;
+
+/* The file systems that the guest mounts, tried in turn. */
+static const char *const vst_fs_types[] = { "ext4", "vfat", "exfat", "ntfs3" };
 
 static unsigned int vst_max = 16;
 module_param_named(max, vst_max, uint, 0444);
@@ -50,9 +71,29 @@ MODULE_PARM_DESC(max, "The largest number of disks to export (default: 16)");
 
 struct vst_disk {
 	struct list_head list;
+	/* A whole disk, or with file systems also a partition. */
 	struct device *ddev;
 	/* The disk's backend, from the first successful open on. */
 	struct vduse_guest_blk *blk;
+	/* With file systems, the mount and its backend. */
+	struct vfsmount *mnt;
+	struct vduse_guest_fs *fs;
+	/* The capacity that the file system was looked for at. */
+	sector_t sectors;
+	/* The disk's sequence number, which a change of its medium raises. */
+	u64 diskseq;
+	/*
+	 * Whether the volume is a partition of a medium that the disk no longer
+	 * has, which it keeps until the disk is scanned again.
+	 */
+	bool stale;
+	/* The polls that a whole disk waited for its partitions. */
+	unsigned int settle;
+	/*
+	 * Whether the volume stays unexported at that capacity, since it has
+	 * no known file system or its export failed for good.
+	 */
+	bool no_fs;
 	struct vduse_guest_config cfg;
 	struct vduse_guest_dev *vdev;
 	char name[VST_NAME_MAX];
@@ -88,6 +129,11 @@ static bool vst_is_usb(struct device *dev)
 	return false;
 }
 
+static struct gendisk *vst_gendisk(struct vst_disk *d)
+{
+	return dev_to_bdev(d->ddev)->bd_disk;
+}
+
 /* Failures that a retry cannot help, such as a host that refuses. */
 static bool vst_permanent(long err)
 {
@@ -115,7 +161,7 @@ static int vst_open(struct vst_disk *d)
 	if (IS_ERR(f))
 		return PTR_ERR(f);
 	/* A disk that was removed can leave its number to a new one. */
-	if (file_bdev(f)->bd_disk != dev_to_disk(d->ddev)) {
+	if (file_bdev(f)->bd_disk != vst_gendisk(d)) {
 		fput(f);
 		return -ENXIO;
 	}
@@ -156,7 +202,7 @@ static long vst_create(struct vst_disk *d)
 		if (taken)
 			continue;
 
-		snprintf(d->name, sizeof(d->name), "%s.disk%u", vst_prefix, n);
+		snprintf(d->name, sizeof(d->name), "%s.disk%u", vst_name_prefix, n);
 		dev = vduse_guest_create(d->name, &vduse_guest_blk_runtime_ops,
 					 d->blk, &d->cfg);
 		if (!IS_ERR(dev)) {
@@ -183,7 +229,8 @@ static void vst_revalidate(struct vst_disk *d)
 {
 	struct file *f;
 
-	if (!(dev_to_disk(d->ddev)->flags & GENHD_FL_REMOVABLE))
+	if (bdev_is_partition(dev_to_bdev(d->ddev)) ||
+	    !(vst_gendisk(d)->flags & GENHD_FL_REMOVABLE))
 		return;
 	f = bdev_file_open_by_dev(d->ddev->devt,
 				  BLK_OPEN_READ | BLK_OPEN_NDELAY, NULL, NULL);
@@ -191,7 +238,10 @@ static void vst_revalidate(struct vst_disk *d)
 		fput(f);
 }
 
-/* Destroy the VDUSE device and close the disk, which can be exported again. */
+/*
+ * Destroy the VDUSE device, and close the disk or put the file system, which
+ * can be exported again.
+ */
 static void vst_unexport(struct vst_disk *d)
 {
 	if (d->vdev) {
@@ -203,11 +253,183 @@ static void vst_unexport(struct vst_disk *d)
 		vduse_guest_blk_close(d->blk);
 		d->blk = NULL;
 	}
+	if (d->fs) {
+		vduse_guest_fs_close(d->fs);
+		d->fs = NULL;
+	}
+	if (d->mnt) {
+		mntput(d->mnt);
+		d->mnt = NULL;
+	}
 	scoped_guard(mutex, &vst_lock) {
 		if (d->id >= 0)
 			clear_bit(d->id, vst_ids);
 	}
 	d->id = -1;
+}
+
+/*
+ * Mount the volume's file system privately, read-only if the volume is or
+ * the file system refuses to be written. Each type fails with -EINVAL on a
+ * volume that is not its own, so -ENODATA means that the volume has no file
+ * system that the guest knows, and another error is a type's own.
+ */
+static struct vfsmount *vst_mount(struct vst_disk *d)
+{
+	bool ro = bdev_read_only(dev_to_bdev(d->ddev));
+	struct file_system_type *type;
+	struct vfsmount *mnt;
+	char path[64], opts[32];
+	long err = -ENODATA;
+	unsigned int i;
+
+	snprintf(path, sizeof(path), "/dev/%s", dev_name(d->ddev));
+	for (i = 0; i < ARRAY_SIZE(vst_fs_types); i++) {
+		type = get_fs_type(vst_fs_types[i]);
+		if (!type)
+			continue;
+		/* The mount parses its options in place. */
+		strscpy(opts, strcmp(vst_fs_types[i], "vfat") ? "" :
+			"utf8");
+		mnt = vfs_kern_mount(type, SB_SILENT | (ro ? SB_RDONLY : 0),
+				     path, opts);
+		if (!ro && IS_ERR(mnt)) {
+			strscpy(opts, strcmp(vst_fs_types[i], "vfat") ? "" :
+				"utf8");
+			mnt = vfs_kern_mount(type, SB_SILENT | SB_RDONLY, path,
+					     opts);
+		}
+		put_filesystem(type);
+		if (!IS_ERR(mnt)) {
+			pr_info("mounted %s as %s%s\n", path, vst_fs_types[i],
+				__mnt_is_readonly(mnt) ? ", read-only" : "");
+			return mnt;
+		}
+		if (PTR_ERR(mnt) != -EINVAL)
+			err = PTR_ERR(mnt);
+	}
+	return ERR_PTR(err);
+}
+
+/* Create the virtio-fs device under the lowest free number. */
+static long vst_create_fs(struct vst_disk *d)
+{
+	struct vduse_guest_dev *dev = ERR_PTR(-ENOSPC);
+	struct vduse_guest_fs *fs;
+	struct vfsmount *mnt;
+	unsigned int n;
+
+	if (!d->fs) {
+		mnt = vst_mount(d);
+		if (IS_ERR(mnt))
+			return PTR_ERR(mnt);
+		fs = vduse_guest_fs_new(mnt, &d->cfg);
+		if (IS_ERR(fs)) {
+			mntput(mnt);
+			return PTR_ERR(fs);
+		}
+		d->mnt = mnt;
+		d->fs = fs;
+	}
+
+	for (n = 0; n < vst_max; n++) {
+		bool taken;
+
+		mutex_lock(&vst_lock);
+		taken = test_and_set_bit(n, vst_ids);
+		mutex_unlock(&vst_lock);
+		if (taken)
+			continue;
+
+		snprintf(d->name, sizeof(d->name), "%s.fs%u", vst_name_prefix, n);
+		vduse_guest_fs_set_tag(d->fs, d->name);
+		dev = vduse_guest_create(d->name, &vduse_guest_fs_ops, d->fs,
+					 &d->cfg);
+		if (!IS_ERR(dev)) {
+			d->id = n;
+			d->vdev = dev;
+			vduse_guest_fs_attach(d->fs, dev);
+			return 0;
+		}
+
+		mutex_lock(&vst_lock);
+		clear_bit(n, vst_ids);
+		mutex_unlock(&vst_lock);
+		if (PTR_ERR(dev) != -EEXIST)
+			break;
+	}
+	return PTR_ERR(dev);
+}
+
+/* Whether a disk has partitions, which the guest exports instead of it. */
+static bool vst_has_partitions(struct gendisk *disk)
+{
+	unsigned long idx = 1;
+
+	return xa_find(&disk->part_tbl, &idx, ULONG_MAX, XA_PRESENT);
+}
+
+/*
+ * Export a volume's file system once it is known, and again when a whole
+ * disk's medium or capacity changes. A partition is unexported for good when
+ * the medium changes, since the disk cannot be scanned again while the
+ * partition is mounted.
+ */
+static void vst_fs_work(struct vst_disk *d)
+{
+	struct block_device *bdev = dev_to_bdev(d->ddev);
+	bool whole = !bdev_is_partition(bdev);
+	sector_t sectors;
+	u64 diskseq;
+	long err;
+
+	if (!disk_live(bdev->bd_disk)) {
+		queue_delayed_work(vst_wq, &d->work, VST_LIVE_INTERVAL);
+		return;
+	}
+	vst_revalidate(d);
+	sectors = bdev_nr_sectors(bdev);
+	diskseq = READ_ONCE(bdev->bd_disk->diskseq);
+	if (sectors != d->sectors || diskseq != d->diskseq) {
+		vst_unexport(d);
+		d->stale = !whole && diskseq != d->diskseq;
+		d->sectors = sectors;
+		d->diskseq = diskseq;
+		d->settle = 0;
+		d->no_fs = false;
+		d->create_tries = 0;
+	}
+	/*
+	 * A whole disk is mounted only once a few polls have shown that it has
+	 * no partitions, which the partition scan adds after the disk.
+	 */
+	if (d->vdev || d->no_fs || d->stale || !sectors ||
+	    (whole && (vst_has_partitions(bdev->bd_disk) ||
+		       d->settle++ < 2))) {
+		queue_delayed_work(vst_wq, &d->work, VST_POLL_INTERVAL);
+		return;
+	}
+
+	err = vst_create_fs(d);
+	if (!err) {
+		pr_info("%s: exporting %s\n", d->name, dev_name(d->ddev));
+	} else if (err == -ENODATA) {
+		pr_info("no known file system on %s\n", dev_name(d->ddev));
+		d->no_fs = true;
+	} else if (err == -EAGAIN) {
+		queue_delayed_work(vst_wq, &d->work, HZ);
+		return;
+	} else if (d->create_tries < VST_CREATE_TRIES && !vst_permanent(err)) {
+		pr_warn("cannot export %s, trying again: %ld\n",
+			dev_name(d->ddev), err);
+		queue_delayed_work(vst_wq, &d->work, HZ << d->create_tries++);
+		return;
+	} else {
+		pr_err("cannot export %s: %ld\n", dev_name(d->ddev), err);
+		vst_unexport(d);
+		d->no_fs = true;
+	}
+	queue_delayed_work(vst_wq, &d->work, VST_POLL_INTERVAL);
 }
 
 static void vst_work(struct work_struct *work)
@@ -218,6 +440,11 @@ static void vst_work(struct work_struct *work)
 
 	if (READ_ONCE(vst_stopping))
 		return;
+
+	if (vst_fs) {
+		vst_fs_work(d);
+		return;
+	}
 
 	if (d->vdev) {
 		vst_revalidate(d);
@@ -296,13 +523,14 @@ static int vst_add_dev(struct device *dev)
 {
 	struct vst_disk *d;
 
-	if (bdev_is_partition(dev_to_bdev(dev)) || !vst_is_usb(dev))
+	if ((!vst_fs && bdev_is_partition(dev_to_bdev(dev))) || !vst_is_usb(dev))
 		return 0;
 
 	d = kzalloc_obj(*d);
 	if (!d)
 		return 0;
 	d->ddev = get_device(dev);
+	d->diskseq = dev_to_bdev(dev)->bd_disk->diskseq;
 	d->id = -1;
 	INIT_DELAYED_WORK(&d->work, vst_work);
 	INIT_WORK(&d->remove_work, vst_remove_work);
@@ -358,12 +586,21 @@ static int __init vst_init(void)
 {
 	int err;
 
-	if (!vst_prefix)
+	if (vst_prefix && vst_fs_prefix) {
+		pr_err("prefix and fs_prefix exclude each other\n");
+		return -EINVAL;
+	}
+	vst_fs = vst_fs_prefix;
+	vst_name_prefix = vst_fs ? vst_fs_prefix : vst_prefix;
+	if (!vst_name_prefix)
 		return 0;
 
-	if (!*vst_prefix || strchr(vst_prefix, '/') ||
-	    strlen(vst_prefix) > VST_NAME_MAX - 16) {
-		pr_err("invalid prefix '%s'\n", vst_prefix);
+	/* A file system's tag is its name, which must fit in 36 bytes. */
+	if (!*vst_name_prefix || strchr(vst_name_prefix, '/') ||
+	    (vst_fs ? strlen(vst_name_prefix) +
+		      snprintf(NULL, 0, ".fs%u", max(vst_max, 1U) - 1) > 36 :
+		      strlen(vst_name_prefix) > VST_NAME_MAX - 16)) {
+		pr_err("invalid prefix '%s'\n", vst_name_prefix);
 		return -EINVAL;
 	}
 	if (!vst_max)
@@ -387,8 +624,9 @@ static int __init vst_init(void)
 		return err;
 	}
 
-	pr_info("exporting USB disks as %s.disk<n>, at most %u\n", vst_prefix,
-		vst_max);
+	pr_info("exporting USB %s as %s.%s<n>, at most %u\n",
+		vst_fs ? "file systems" : "disks", vst_name_prefix,
+		vst_fs ? "fs" : "disk", vst_max);
 	return 0;
 }
 late_initcall(vst_init);
