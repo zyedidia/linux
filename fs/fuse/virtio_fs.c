@@ -70,6 +70,7 @@ struct virtio_fs {
 	struct virtio_fs_vq *vqs;
 	unsigned int nvqs;               /* number of virtqueues */
 	unsigned int num_request_queues; /* number of request queues */
+	unsigned int request_vq_size;    /* entries of a request queue */
 	struct dax_device *dax_dev;
 
 	unsigned int *mq_map; /* index = cpu id, value = request vq id */
@@ -78,6 +79,15 @@ struct virtio_fs {
 	void *window_kaddr;
 	phys_addr_t window_phys_addr;
 	size_t window_len;
+
+	/*
+	 * The watchdog fails every request of a device that needs a reset,
+	 * which it would never complete, under kill_lock and once.
+	 */
+	struct virtio_device *vdev;
+	struct delayed_work watchdog;
+	struct mutex kill_lock;
+	bool killed;
 };
 
 struct virtio_fs_forget_req {
@@ -748,12 +758,16 @@ static void copy_args_from_argbuf(struct fuse_args *args, struct fuse_req *req)
 		offset += argsize;
 
 		if (i != args->out_numargs - 1)
-			remaining -= argsize;
+			remaining = remaining > argsize ? remaining - argsize : 0;
 	}
 
-	/* Store the actual size of the variable-length arg */
+	/*
+	 * Store the actual size of the variable-length arg, which a reply
+	 * longer than the buffer must not grow.
+	 */
 	if (args->out_argvar)
-		args->out_args[args->out_numargs - 1].size = remaining;
+		args->out_args[args->out_numargs - 1].size =
+			min(remaining, args->out_args[args->out_numargs - 1].size);
 
 	kfree(req->argbuf);
 	req->argbuf = NULL;
@@ -763,9 +777,33 @@ static void copy_args_from_argbuf(struct fuse_args *args, struct fuse_req *req)
 static bool virtio_fs_verify_response(struct fuse_req *req, unsigned int len)
 {
 	struct fuse_out_header *oh = &req->out.h;
+	unsigned int expected;
 
 	if (len < sizeof(*oh)) {
 		pr_warn("virtio-fs: response too short (%u)\n", len);
+		return false;
+	}
+	/* The callers of a request take a positive result as a length. */
+	if (oh->error <= -512 || oh->error > 0) {
+		pr_warn("virtio-fs: invalid error %d\n", oh->error);
+		return false;
+	}
+	/*
+	 * An error comes alone, and a reply fills its arguments, apart from
+	 * a last one of variable length, as /dev/fuse requires, so that no
+	 * argument is left with what the buffer held before.
+	 */
+	expected = fuse_len_args(req->args->out_numargs,
+				 req->args->out_args);
+	if ((oh->error && len != sizeof(*oh)) ||
+	    (!oh->error && (len - sizeof(*oh) > expected ||
+			    (!req->args->out_argvar &&
+			     len - sizeof(*oh) != expected) ||
+			    (req->args->out_argvar &&
+			     expected - (len - sizeof(*oh)) >
+			     req->args->out_args[req->args->out_numargs - 1].size)))) {
+		pr_warn("virtio-fs: reply of %u bytes for %u expected\n", len,
+			expected);
 		return false;
 	}
 	if (oh->len != len) {
@@ -825,6 +863,22 @@ static void virtio_fs_complete_req_work(struct work_struct *work)
 	kfree(w);
 }
 
+static void virtio_fs_end_req(struct fuse_req *req, struct virtio_fs_vq *fsvq)
+{
+	/* blocking async request completes in a worker context */
+	if (req->args->may_block) {
+		struct virtio_fs_req_work *w;
+
+		w = kzalloc_obj(*w, GFP_NOFS | __GFP_NOFAIL);
+		INIT_WORK(&w->done_work, virtio_fs_complete_req_work);
+		w->fsvq = fsvq;
+		w->req = req;
+		schedule_work(&w->done_work);
+	} else {
+		virtio_fs_request_complete(req, fsvq);
+	}
+}
+
 static void virtio_fs_requests_done_work(struct work_struct *work)
 {
 	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
@@ -856,19 +910,7 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
 	/* End requests */
 	list_for_each_entry_safe(req, next, &reqs, list) {
 		list_del_init(&req->list);
-
-		/* blocking async request completes in a worker context */
-		if (req->args->may_block) {
-			struct virtio_fs_req_work *w;
-
-			w = kzalloc_obj(*w, GFP_NOFS | __GFP_NOFAIL);
-			INIT_WORK(&w->done_work, virtio_fs_complete_req_work);
-			w->fsvq = fsvq;
-			w->req = req;
-			schedule_work(&w->done_work);
-		} else {
-			virtio_fs_request_complete(req, fsvq);
-		}
+		virtio_fs_end_req(req, fsvq);
 	}
 
 	/* Try to push previously queued requests, as the queue might no longer be full */
@@ -1003,6 +1045,7 @@ static int virtio_fs_setup_vqs(struct virtio_device *vdev,
 
 	for (i = 0; i < fs->nvqs; i++)
 		fs->vqs[i].vq = vqs[i];
+	fs->request_vq_size = virtqueue_get_vring_size(vqs[VQ_REQUEST]);
 
 	virtio_fs_start_all_queues(fs);
 out:
@@ -1139,6 +1182,76 @@ static int virtio_fs_setup_dax(struct virtio_device *vdev, struct virtio_fs *fs)
 					fs->dax_dev);
 }
 
+/* The interval at which the watchdog checks whether the device needs a reset. */
+#define VIRTIO_FS_WATCHDOG_INTERVAL HZ
+
+/*
+ * Fail every request of a device that needs a reset, such as a VDUSE device
+ * whose server has exited, once. The broken virtqueues refuse new requests,
+ * the device's buffers are detached after the reset, and the queued requests
+ * fail in the dispatch works, so that the waiters and the drains end.
+ */
+static void virtio_fs_kill(struct virtio_fs *fs)
+{
+	struct virtio_fs_vq *fsvq;
+	struct fuse_req *req, *next;
+	unsigned int i;
+	void *buf;
+
+	guard(mutex)(&fs->kill_lock);
+	if (fs->killed)
+		return;
+	fs->killed = true;
+	dev_warn(&fs->vdev->dev, "failing the requests of a device that needs a reset\n");
+
+	virtio_break_device(fs->vdev);
+	virtio_reset_device(fs->vdev);
+	for (i = 0; i < fs->nvqs; i++) {
+		LIST_HEAD(reqs);
+
+		fsvq = &fs->vqs[i];
+		spin_lock(&fsvq->lock);
+		while ((buf = virtqueue_detach_unused_buf(fsvq->vq))) {
+			if (i == VQ_HIPRIO) {
+				kfree(buf);
+				dec_in_flight_req(fsvq);
+				continue;
+			}
+			req = buf;
+			req->out.h.error = -ENOTCONN;
+			req->out.h.len = sizeof(req->out.h);
+			spin_lock(&fsvq->fud->pq.lock);
+			list_move_tail(&req->list, &reqs);
+			spin_unlock(&fsvq->fud->pq.lock);
+		}
+		spin_unlock(&fsvq->lock);
+
+		list_for_each_entry_safe(req, next, &reqs, list) {
+			list_del_init(&req->list);
+			virtio_fs_end_req(req, fsvq);
+		}
+		schedule_work(&fsvq->dispatch_work);
+	}
+}
+
+static bool virtio_fs_needs_reset(struct virtio_fs *fs)
+{
+	return fs->vdev->config->get_status(fs->vdev) &
+	       VIRTIO_CONFIG_S_NEEDS_RESET;
+}
+
+static void virtio_fs_watchdog(struct work_struct *work)
+{
+	struct virtio_fs *fs = container_of(to_delayed_work(work),
+					    struct virtio_fs, watchdog);
+
+	if (virtio_fs_needs_reset(fs)) {
+		virtio_fs_kill(fs);
+		return;
+	}
+	schedule_delayed_work(&fs->watchdog, VIRTIO_FS_WATCHDOG_INTERVAL);
+}
+
 static int virtio_fs_probe(struct virtio_device *vdev)
 {
 	struct virtio_fs *fs;
@@ -1149,6 +1262,9 @@ static int virtio_fs_probe(struct virtio_device *vdev)
 		return -ENOMEM;
 	kobject_init(&fs->kobj, &virtio_fs_ktype);
 	vdev->priv = fs;
+	fs->vdev = vdev;
+	mutex_init(&fs->kill_lock);
+	INIT_DELAYED_WORK(&fs->watchdog, virtio_fs_watchdog);
 
 	ret = virtio_fs_read_tag(vdev, fs);
 	if (ret < 0)
@@ -1173,6 +1289,7 @@ static int virtio_fs_probe(struct virtio_device *vdev)
 	if (ret < 0)
 		goto out_vqs;
 
+	schedule_delayed_work(&fs->watchdog, VIRTIO_FS_WATCHDOG_INTERVAL);
 	return 0;
 
 out_vqs:
@@ -1209,7 +1326,16 @@ static void virtio_fs_remove(struct virtio_device *vdev)
 	sysfs_remove_link(&fs->kobj, "device");
 	kobject_put(fs->mqs_kobj);
 	kobject_del(&fs->kobj);
+	/*
+	 * The drain waits for the requests, which a broken device never ends,
+	 * so the watchdog keeps running through it, and the dispatch works
+	 * that a late kill queues are flushed once it has stopped.
+	 */
+	if (virtio_fs_needs_reset(fs))
+		virtio_fs_kill(fs);
 	virtio_fs_stop_all_queues(fs);
+	virtio_fs_drain_all_queues_locked(fs);
+	cancel_delayed_work_sync(&fs->watchdog);
 	virtio_fs_drain_all_queues_locked(fs);
 	virtio_reset_device(vdev);
 	virtio_fs_cleanup_vqs(vdev);
@@ -1705,8 +1831,9 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
 		return -EINVAL;
 	}
 
-	virtqueue_size = virtqueue_get_vring_size(fs->vqs[VQ_REQUEST].vq);
-	if (WARN_ON(virtqueue_size <= FUSE_HEADER_OVERHEAD))
+	/* The device chooses the size, which may be too small for a request. */
+	virtqueue_size = fs->request_vq_size;
+	if (virtqueue_size <= FUSE_HEADER_OVERHEAD)
 		goto out_err;
 
 	err = -ENOMEM;
@@ -1725,11 +1852,21 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
 	fc->delete_stale = true;
 	fc->auto_submounts = true;
 	fc->sync_fs = true;
+	/*
+	 * The FUSE core would end the requests that the device holds if they
+	 * timed out, and would free them while the device may still complete
+	 * them.
+	 */
+	fc->transport_owns_reqs = true;
 	fc->use_pages_for_kvec_io = true;
 
-	/* Tell FUSE to split requests that exceed the virtqueue's size */
+	/*
+	 * Tell FUSE to split requests that exceed the virtqueue's size, also
+	 * when the device does not negotiate FUSE_MAX_PAGES.
+	 */
 	fc->max_pages_limit = min_t(unsigned int, fc->max_pages_limit,
 				    virtqueue_size - FUSE_HEADER_OVERHEAD);
+	fc->max_pages = min(fc->max_pages, fc->max_pages_limit);
 
 	fsc->s_fs_info = fm;
 	sb = sget_fc(fsc, virtio_fs_test_super, set_anon_super_fc);

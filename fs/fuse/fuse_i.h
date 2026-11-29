@@ -669,6 +669,13 @@ struct fuse_conn {
 	/** @no_force_umount: Do not allow MNT_FORCE umount */
 	unsigned int no_force_umount:1;
 
+	/**
+	 * @transport_owns_reqs: The transport holds the requests that it sent
+	 * until it completes them, so they never time out and never go over
+	 * io_uring.
+	 */
+	unsigned int transport_owns_reqs:1;
+
 	/** @auto_submounts: Auto-mount submounts announced by the server */
 	unsigned int auto_submounts:1;
 
