@@ -67,10 +67,13 @@
 #define VDUSE_DEVICE_FEATURES (GENMASK_ULL(23, 0) | GENMASK_ULL(63, 50))
 /*
  * The host driver allocates each ring at its largest size, and the queues
- * of an input or a USB disk need few entries. A disk's request without an
- * indirect table takes at least three.
+ * of an input, a USB disk or its file system need few entries. A disk's
+ * request without an indirect table takes at least three, and a file
+ * system's request, without one, a descriptor for each of the 32 pages that
+ * FUSE sends by default and a few for its headers.
  */
 #define VDUSE_EPHEMERAL_MIN_VQ_SIZE 4
+#define VDUSE_EPHEMERAL_FS_MIN_VQ_SIZE 64
 #define VDUSE_EPHEMERAL_MAX_VQ_SIZE 256
 #define VDUSE_MAX_SHM 8
 #define VDUSE_MAX_SHM_SIZE (1ULL << 40)
@@ -2591,6 +2594,15 @@ static long vduse_dev_ioctl(struct file *file, unsigned int cmd,
 		unsigned long size = offsetof(struct vduse_config_data,
 					      buffer);
 
+		/*
+		 * The host mounts an ephemeral virtio-fs device by its tag,
+		 * which its creator checked, and which must not change.
+		 */
+		ret = -EPERM;
+		if ((dev->flags & VDUSE_DEV_F_EPHEMERAL) &&
+		    dev->device_id == VIRTIO_ID_FS)
+			break;
+
 		ret = -EFAULT;
 		if (copy_from_user(&config, argp, size))
 			break;
@@ -2645,7 +2657,9 @@ static long vduse_dev_ioctl(struct file *file, unsigned int cmd,
 			break;
 
 		if ((dev->flags & VDUSE_DEV_F_EPHEMERAL) &&
-		    (config.max_size < VDUSE_EPHEMERAL_MIN_VQ_SIZE ||
+		    (config.max_size < (dev->device_id == VIRTIO_ID_FS ?
+					VDUSE_EPHEMERAL_FS_MIN_VQ_SIZE :
+					VDUSE_EPHEMERAL_MIN_VQ_SIZE) ||
 		     config.max_size > VDUSE_EPHEMERAL_MAX_VQ_SIZE))
 			break;
 
@@ -3354,7 +3368,7 @@ static bool features_is_valid(struct vduse_dev_config *config)
  * its host driver parses the least of. A block device leaves out the
  * geometry, topology, discard, zoned and multiqueue features, and the
  * segment size limit, which the block layer warns about when it is too
- * small.
+ * small, and a file system device leaves out the notification queue.
  */
 static bool ephemeral_features_valid(struct vduse_dev_config *config)
 {
@@ -3362,6 +3376,7 @@ static bool ephemeral_features_valid(struct vduse_dev_config *config)
 
 	switch (config->device_id) {
 	case VIRTIO_ID_INPUT:
+	case VIRTIO_ID_FS:
 		allowed = 0;
 		break;
 	case VIRTIO_ID_BLOCK:
@@ -3393,9 +3408,9 @@ static bool vduse_validate_config(struct vduse_dev_config *config,
 
 	/*
 	 * An input device must disappear with its creator, so that a key it
-	 * holds down is released. Only an input or block device may be
-	 * ephemeral, and its creator needs CAP_SYS_ADMIN, so that unprivileged
-	 * creators cannot take the max_ephemeral slots.
+	 * holds down is released. Only an input, block or file system device
+	 * may be ephemeral, and its creator needs CAP_SYS_ADMIN, so that
+	 * unprivileged creators cannot take the max_ephemeral slots.
 	 */
 	if (config->device_id == VIRTIO_ID_INPUT &&
 	    !(config->flags & VDUSE_DEV_F_EPHEMERAL))
@@ -3988,6 +4003,7 @@ static struct virtio_device_id id_table[] = {
 	{ VIRTIO_ID_GPU, VIRTIO_DEV_ANY_ID },
 	{ VIRTIO_ID_MAC80211_WLAN, VIRTIO_DEV_ANY_ID },
 	{ VIRTIO_ID_INPUT, VIRTIO_DEV_ANY_ID },
+	{ VIRTIO_ID_FS, VIRTIO_DEV_ANY_ID },
 	{ 0 },
 };
 

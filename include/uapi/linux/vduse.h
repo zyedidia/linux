@@ -65,15 +65,19 @@ struct vduse_dev_config {
  * device's file is released, VDUSE fails the device's pending and later
  * messages, removes it from the vDPA bus and destroys it, and the file can
  * never be opened again. A device whose file was never opened goes the same
- * way when the control file that created it is released. Only a virtio-input
- * or virtio-blk device may be ephemeral, every virtio-input device must be,
- * and the creator of an ephemeral device needs CAP_SYS_ADMIN. An ephemeral
- * virtio-blk device may offer only the SEG_MAX, RO, BLK_SIZE and FLUSH device
- * features. An ephemeral device's queues hold 4 to 256 entries, and it may
- * raise at most 10 configuration interrupts a second, beyond which
- * VDUSE_DEV_INJECT_CONFIG_IRQ fails with -EBUSY. Synchronous messages to an
- * ephemeral device time out after 5 seconds by default, and may wait 5 seconds
- * in all until the driver's DRIVER_OK is answered.
+ * way when the control file that created it is released. Only a virtio-input,
+ * virtio-blk or virtio-fs device may be ephemeral, every virtio-input device
+ * must be, and the creator of an ephemeral device needs CAP_SYS_ADMIN. An
+ * ephemeral virtio-blk device may offer only the SEG_MAX, RO, BLK_SIZE and
+ * FLUSH device features, and an ephemeral virtio-input or virtio-fs device
+ * none. The configuration of an ephemeral virtio-fs device, which holds the
+ * tag that the host mounts it by, cannot be changed with VDUSE_DEV_SET_CONFIG.
+ * An ephemeral device's queues hold 4 to 256 entries, and a virtio-fs device's
+ * at least 64. An ephemeral device may raise at most 10 configuration
+ * interrupts a second, beyond which VDUSE_DEV_INJECT_CONFIG_IRQ fails with
+ * -EBUSY. Synchronous messages to an ephemeral device time out after 5 seconds
+ * by default, and may wait 5 seconds in all until the driver's DRIVER_OK is
+ * answered.
  */
 #define VDUSE_DEV_F_EPHEMERAL	(1 << 0)
 
