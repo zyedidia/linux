@@ -113,6 +113,17 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
 	}
 
 	/*
+	 * Huge pages of the memory file let the host's IOMMU and a device's
+	 * page tables map guest memory in large pages. The host gives them
+	 * to a shared mapping that asks for them when its shmem_enabled is
+	 * advise or always.
+	 */
+	err = os_advise_hugepage((void *) reserve_end, map_size);
+	if (err < 0)
+		os_info("setup_physmem - no huge pages for memory, errno = %d\n",
+			-err);
+
+	/*
 	 * Special kludge - This page will be mapped in to userspace processes
 	 * from physmem_fd, so it needs to be written out there.
 	 */

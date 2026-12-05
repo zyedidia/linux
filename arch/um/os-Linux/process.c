@@ -100,6 +100,13 @@ int os_map_memory(void *virt, int fd, unsigned long long off, unsigned long len,
 	return 0;
 }
 
+int os_advise_hugepage(void *addr, unsigned long len)
+{
+	if (madvise(addr, len, MADV_HUGEPAGE) < 0)
+		return -errno;
+	return 0;
+}
+
 int os_protect_memory(void *addr, unsigned long len, int r, int w, int x)
 {
 	int prot = ((r ? PROT_READ : 0) | (w ? PROT_WRITE : 0) |
