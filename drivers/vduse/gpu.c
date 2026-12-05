@@ -394,7 +394,11 @@ static int vduse_guest_gpu_bo_map(struct vduse_guest_gpu_res *res)
 		err = vduse_guest_gpu_map_vram(res, &stuck);
 	} else {
 		err = vduse_guest_gpu_amdgpu_pages(res, &pages);
-		if (!err)
+		if (err)
+			pr_warn_ratelimited("%s: resource %u has no pages in GTT: %d\n",
+					    vduse_guest_name(res->gpu->dev),
+					    res->id, err);
+		else
 			err = vduse_guest_gpu_map_pages(res->gpu,
 							res->map_offset, pages,
 							res->size >> PAGE_SHIFT,
@@ -687,6 +691,8 @@ static u32 vduse_guest_gpu_map_blob(struct vduse_guest_gpu *gpu,
 	return VIRTIO_GPU_RESP_OK_MAP_INFO;
 
 fail:
+	pr_warn_ratelimited("%s: resource %u of %llu bytes: MAP_BLOB failed: %d\n",
+			    vduse_guest_name(gpu->dev), res->id, res->size, err);
 	return err == -ENOMEM ? VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY :
 				VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
 }
@@ -845,6 +851,9 @@ static u32 vduse_guest_gpu_ctx_resource(struct vduse_guest_gpu *gpu,
 /*
  * Run the ccmds of a SUBMIT_3D, whose stream follows the command in the
  * chain. A fenced command without a ring belongs to the device's timeline.
+ * A stream that does not run to its end is an asynchronous error of its
+ * context, since the fence of the command can complete without the work of
+ * the ccmds that did not run.
  */
 static u32 vduse_guest_gpu_submit_3d(struct vduse_guest_gpu *gpu,
 				     const struct virtio_gpu_cmd_submit *cmd,
@@ -860,16 +869,21 @@ static u32 vduse_guest_gpu_submit_3d(struct vduse_guest_gpu *gpu,
 	ctx = xa_load(&gpu->contexts, le32_to_cpu(cmd->hdr.ctx_id));
 	if (!ctx)
 		return VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
-	if (size > VDUSE_GUEST_GPU_SUBMIT_MAX || size > in_len - sizeof(*cmd))
+	if (size > VDUSE_GUEST_GPU_SUBMIT_MAX || size > in_len - sizeof(*cmd)) {
+		vduse_guest_gpu_amdgpu_async_error(gpu, ctx, "SUBMIT_3D", -EINVAL);
 		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	}
 
 	buf = kvmalloc(size, GFP_KERNEL);
-	if (!buf)
+	if (!buf) {
+		vduse_guest_gpu_amdgpu_async_error(gpu, ctx, "SUBMIT_3D", -ENOMEM);
 		return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+	}
 	iov_iter_kvec(&it, ITER_SOURCE, riov->iov, riov->used, in_len);
 	iov_iter_advance(&it, sizeof(*cmd));
 	if (copy_from_iter(buf, size, &it) != size) {
 		kvfree(buf);
+		vduse_guest_gpu_amdgpu_async_error(gpu, ctx, "SUBMIT_3D", -EFAULT);
 		return VIRTIO_GPU_RESP_ERR_UNSPEC;
 	}
 
@@ -877,7 +891,11 @@ static u32 vduse_guest_gpu_submit_3d(struct vduse_guest_gpu *gpu,
 					    (flags & VIRTIO_GPU_FLAG_FENCE) &&
 					    !(flags & VIRTIO_GPU_FLAG_INFO_RING_IDX));
 	kvfree(buf);
-	return err ? VIRTIO_GPU_RESP_ERR_UNSPEC : VIRTIO_GPU_RESP_OK_NODATA;
+	if (err) {
+		vduse_guest_gpu_amdgpu_async_error(gpu, ctx, "SUBMIT_3D", err);
+		return VIRTIO_GPU_RESP_ERR_UNSPEC;
+	}
+	return VIRTIO_GPU_RESP_OK_NODATA;
 }
 
 /*
@@ -1580,6 +1598,8 @@ static void vduse_guest_gpu_show(void *priv, struct seq_file *m)
 		   atomic64_read(&s->cursor_errors));
 	seq_printf(m, "  %-18s %lld\n", "transfers",
 		   atomic64_read(&s->transfers));
+	seq_printf(m, "  %-18s %lld\n", "async_errors",
+		   atomic64_read(&s->async_errors));
 	seq_printf(m, "  %-18s %lld\n", "flips_timed",
 		   atomic64_read(&s->flips_timed));
 	seq_printf(m, "  %-18s %lld\n", "flip_commit_us",

@@ -23,6 +23,8 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/bitops.h>
+#include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
@@ -657,11 +659,20 @@ void vduse_guest_gpu_amdgpu_update_heaps(struct vduse_guest_gpu *gpu,
 	shmem->gtt.max_allocation = vram_gtt.vram_cpu_accessible_size;
 }
 
-/* Count an asynchronous error, which Mesa treats as a lost context. */
-static void vduse_guest_gpu_async_error(struct vduse_guest_gpu_ctx *ctx)
+/*
+ * Count an asynchronous error, which Mesa treats as a lost context, and log
+ * the command that failed and its error.
+ */
+void vduse_guest_gpu_amdgpu_async_error(struct vduse_guest_gpu *gpu,
+					struct vduse_guest_gpu_ctx *ctx,
+					const char *cmd, int err)
 {
 	struct vduse_guest_gpu_shmem *shmem;
 
+	atomic64_inc(&gpu->stats.async_errors);
+	ctx->failed = true;
+	pr_warn_ratelimited("%s: context %u: %s failed: %d\n",
+			    vduse_guest_name(gpu->dev), ctx->id, cmd, err);
 	if (!ctx->shmem)
 		return;
 	shmem = ctx->shmem->vaddr;
@@ -669,11 +680,32 @@ static void vduse_guest_gpu_async_error(struct vduse_guest_gpu_ctx *ctx)
 }
 
 /*
+ * Whether a BO of size bytes can be mapped from VRAM. The host maps VRAM
+ * through the CPU-visible part of BAR0, which on an APU in passthrough mode
+ * is far smaller than VRAM. A BO larger than the share of it that amdgpu
+ * reports as the largest allocation could never be placed there.
+ */
+static bool vduse_guest_gpu_fits_vis_vram(struct vduse_guest_gpu *gpu,
+					  struct vduse_guest_gpu_ctx *ctx,
+					  u64 size)
+{
+	struct drm_amdgpu_info req = { .query = AMDGPU_INFO_VRAM_GTT };
+	struct drm_amdgpu_info_vram_gtt vram_gtt;
+
+	vduse_guest_gpu_ureset(gpu);
+	if (vduse_guest_gpu_info(gpu, ctx->file, &req, &vram_gtt,
+				 sizeof(vram_gtt)))
+		return false;
+	return size <= vram_gtt.vram_cpu_accessible_size / 4 * 3;
+}
+
+/*
  * Allocate the BO of a GEM_NEW request when the blob that names it is
  * created. A mappable blob whose BO allows CPU access is placed in GTT,
- * whatever heap Mesa asked for, unless the vram option is set and Mesa asked
- * for VRAM. It is then created in CPU-visible VRAM, and mapping it keeps it
- * there. The context that creates the blob gets the BO's handle.
+ * whatever heap Mesa asked for, unless the vram option is set, Mesa asked
+ * for VRAM, and the BO fits in CPU-visible VRAM. It is then created in
+ * CPU-visible VRAM, and mapping it keeps it there. The context that creates
+ * the blob gets the BO's handle.
  */
 int vduse_guest_gpu_amdgpu_create_bo(struct vduse_guest_gpu *gpu,
 				     struct vduse_guest_gpu_ctx *ctx,
@@ -701,7 +733,8 @@ int vduse_guest_gpu_amdgpu_create_bo(struct vduse_guest_gpu *gpu,
 	flags = req->flags;
 	if ((res->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE) &&
 	    !(flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS)) {
-		if (gpu->vram && (domains & AMDGPU_GEM_DOMAIN_VRAM)) {
+		if (gpu->vram && (domains & AMDGPU_GEM_DOMAIN_VRAM) &&
+		    vduse_guest_gpu_fits_vis_vram(gpu, ctx, req->alloc_size)) {
 			domains = AMDGPU_GEM_DOMAIN_VRAM;
 			flags |= AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
 		} else {
@@ -738,7 +771,7 @@ int vduse_guest_gpu_amdgpu_create_bo(struct vduse_guest_gpu *gpu,
 	vduse_guest_gpu_amdgpu_update_heaps(gpu, ctx);
 out:
 	if (err)
-		vduse_guest_gpu_async_error(ctx);
+		vduse_guest_gpu_amdgpu_async_error(gpu, ctx, "GEM_NEW", err);
 	kfree(req);
 	return err;
 }
@@ -975,7 +1008,6 @@ static int vduse_guest_gpu_gem_new(struct vduse_guest_gpu *gpu,
 	return 0;
 
 fail:
-	vduse_guest_gpu_async_error(ctx);
 	return err;
 }
 
@@ -1014,7 +1046,7 @@ static int vduse_guest_gpu_bo_va_op(struct vduse_guest_gpu *gpu,
 	rsp->ret = vduse_guest_gpu_ioctl(gpu, ctx->file, DRM_IOCTL_AMDGPU_GEM_VA,
 					 &va, sizeof(va));
 	if (rsp->ret)
-		vduse_guest_gpu_async_error(ctx);
+		vduse_guest_gpu_amdgpu_async_error(gpu, ctx, "BO_VA_OP", rsp->ret);
 	return 0;
 }
 
@@ -1284,6 +1316,7 @@ static int vduse_guest_gpu_cs_submit(struct vduse_guest_gpu *gpu,
 	struct drm_syncobj *syncobj;
 	void __user *udata = NULL;
 	unsigned int i, n = 0;
+	unsigned long deadline;
 	size_t descs_len;
 	u64 __user *uptrs;
 	struct ccmd_rsp *rsp;
@@ -1441,10 +1474,24 @@ static int vduse_guest_gpu_cs_submit(struct vduse_guest_gpu *gpu,
 	cs.in.ctx_id = req->ctx_id;
 	cs.in.num_chunks = n;
 	cs.in.chunks = (uintptr_t)uptrs;
-	r = vduse_guest_gpu_ioctl(gpu, ctx->file, DRM_IOCTL_AMDGPU_CS, &cs,
-				  sizeof(cs));
+	/*
+	 * Mesa retries a CS that amdgpu refuses for lack of memory, which can
+	 * be transient, for up to a second, and so does the backend. A context
+	 * that has already failed is not retried, since Mesa sends its later
+	 * submissions without waiting, and each retry stalls the worker that
+	 * every context shares.
+	 */
+	deadline = jiffies + HZ;
+	for (;;) {
+		r = vduse_guest_gpu_ioctl(gpu, ctx->file, DRM_IOCTL_AMDGPU_CS,
+					  &cs, sizeof(cs));
+		if (r != -ENOMEM || ctx->failed || time_after(jiffies, deadline))
+			break;
+		usleep_range(1000, 2000);
+	}
 	if (r)
 		goto out;
+	ctx->failed = false;
 
 	syncobj = drm_syncobj_find(vduse_guest_gpu_drm_file(ctx->file),
 				   tl->syncobj);
@@ -1456,7 +1503,7 @@ static int vduse_guest_gpu_cs_submit(struct vduse_guest_gpu *gpu,
 
 out:
 	if (r)
-		vduse_guest_gpu_async_error(ctx);
+		vduse_guest_gpu_amdgpu_async_error(gpu, ctx, "CS_SUBMIT", r);
 	kfree(bo_list);
 	kfree(chunks);
 	/*

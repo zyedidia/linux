@@ -614,9 +614,16 @@ static int uml_vduse_shm_map(struct vduse_guest_dev *dev, u8 id,
 	if (!r)
 		return -ENOMEM;
 	for (i = 0; i < nr; i++) {
-		if (!ranges[i].file &&
-		    (u->mem_file < 0 || ranges[i].phys > physmem_size ||
-		     ranges[i].size > physmem_size - ranges[i].phys)) {
+		if (!ranges[i].file && u->mem_file < 0) {
+			pr_warn_ratelimited("vduse: range %u of %u is in the guest's memory, whose file is not registered\n",
+					    i, nr);
+			kvfree(r);
+			return -EINVAL;
+		}
+		if (!ranges[i].file && (ranges[i].phys > physmem_size ||
+		    ranges[i].size > physmem_size - ranges[i].phys)) {
+			pr_warn_ratelimited("vduse: range %u of %u at %#llx, %#llx bytes, is outside the guest's memory\n",
+					    i, nr, (u64)ranges[i].phys, ranges[i].size);
 			kvfree(r);
 			return -EINVAL;
 		}
@@ -627,6 +634,9 @@ static int uml_vduse_shm_map(struct vduse_guest_dev *dev, u8 id,
 	}
 
 	err = uml_vduse_user_shm_map(u->fd, id, r, nr);
+	if (err)
+		pr_warn_ratelimited("vduse: the host refused %u ranges from %#llx to region %u: %d\n",
+				    nr, r[0].offset, id, err);
 	kvfree(r);
 	return err;
 }

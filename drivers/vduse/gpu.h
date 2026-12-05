@@ -169,6 +169,11 @@ struct vduse_guest_gpu_ctx {
 	unsigned int nr_timelines;
 	struct vduse_guest_gpu_timeline *timelines;
 	void *rsp;
+	/*
+	 * Whether the context had an asynchronous error since its last
+	 * CS_SUBMIT that succeeded.
+	 */
+	bool failed;
 };
 
 /*
@@ -183,6 +188,8 @@ struct vduse_guest_gpu_ctx {
  * commands committed on a scanout that is on are counted in cursor_updates
  * and cursor_moves, and failed ones in cursor_errors. TRANSFER_TO_HOST_2D
  * commands that copied a 2D resource's backing are counted in transfers.
+ * Commands, ccmds and SUBMIT_3D streams whose failure Mesa learns of only
+ * through the context's async_error are counted in async_errors.
  */
 struct vduse_guest_gpu_stats {
 	atomic64_t commands;
@@ -200,6 +207,7 @@ struct vduse_guest_gpu_stats {
 	atomic64_t cursor_moves;
 	atomic64_t cursor_errors;
 	atomic64_t transfers;
+	atomic64_t async_errors;
 };
 
 struct vduse_guest_gpu {
@@ -286,6 +294,9 @@ void vduse_guest_gpu_amdgpu_ctx_init(struct vduse_guest_gpu *gpu,
 				     struct vduse_guest_gpu_ctx *ctx);
 void vduse_guest_gpu_amdgpu_ctx_fini(struct vduse_guest_gpu *gpu,
 				     struct vduse_guest_gpu_ctx *ctx);
+void vduse_guest_gpu_amdgpu_async_error(struct vduse_guest_gpu *gpu,
+					struct vduse_guest_gpu_ctx *ctx,
+					const char *cmd, int err);
 int vduse_guest_gpu_amdgpu_submit(struct vduse_guest_gpu *gpu,
 				  struct vduse_guest_gpu_ctx *ctx,
 				  const void *buf, size_t size,
