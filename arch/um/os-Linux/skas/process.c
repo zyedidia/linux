@@ -277,7 +277,7 @@ static void handle_trap(struct uml_pt_regs *regs)
 
 extern char __syscall_stub_start[];
 
-static int stub_exe_fd;
+int stub_exe_fd __ro_after_init;
 
 struct tramp_data {
 	struct stub_data *stub_data;
@@ -361,7 +361,11 @@ extern char *tempdir;
 #define MFD_EXEC 0x0010U
 #endif
 
-static int __init init_stub_exe_fd(void)
+/*
+ * Create the stub executable's file before the sandbox, whose filter allows
+ * execveat only for it.
+ */
+void __init init_stub_exe_fd(void)
 {
 	size_t written = 0;
 	char *tmpfile = NULL;
@@ -370,23 +374,29 @@ static int __init init_stub_exe_fd(void)
 				   MFD_EXEC | MFD_CLOEXEC | MFD_ALLOW_SEALING);
 
 	if (stub_exe_fd < 0) {
-		if (tempdir == NULL)
-			panic("No tempdir for the stub binary: %d", -errno);
+		if (tempdir == NULL) {
+			os_warn("No tempdir for the stub binary: %d\n", -errno);
+			exit(1);
+		}
 
-		printk(UM_KERN_INFO "Could not create executable memfd, using temporary file!");
+		os_info("Could not create executable memfd, using temporary file\n");
 
 		tmpfile = malloc(strlen(tempdir) +
 				  strlen(STUB_EXE_NAME_TEMPLATE) + 1);
-		if (tmpfile == NULL)
-			panic("Failed to allocate memory for stub binary name");
+		if (tmpfile == NULL) {
+			os_warn("Failed to allocate memory for stub binary name\n");
+			exit(1);
+		}
 
 		strcpy(tmpfile, tempdir);
 		strcat(tmpfile, STUB_EXE_NAME_TEMPLATE);
 
 		stub_exe_fd = mkstemp(tmpfile);
-		if (stub_exe_fd < 0)
-			panic("Could not create temporary file for stub binary: %d",
-			      -errno);
+		if (stub_exe_fd < 0) {
+			os_warn("Could not create temporary file for stub binary: %d\n",
+				-errno);
+			exit(1);
+		}
 	}
 
 	while (written < stub_exe_end - stub_exe_start) {
@@ -398,7 +408,8 @@ static int __init init_stub_exe_fd(void)
 
 			if (tmpfile)
 				unlink(tmpfile);
-			panic("Failed write stub binary: %d", -errno);
+			os_warn("Failed write stub binary: %d\n", -errno);
+			exit(1);
 		}
 
 		written += res;
@@ -410,24 +421,23 @@ static int __init init_stub_exe_fd(void)
 	} else {
 		if (fchmod(stub_exe_fd, 00500) < 0) {
 			unlink(tmpfile);
-			panic("Could not make stub binary executable: %d",
-			      -errno);
+			os_warn("Could not make stub binary executable: %d\n",
+				-errno);
+			exit(1);
 		}
 
 		close(stub_exe_fd);
 		stub_exe_fd = open(tmpfile, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 		if (stub_exe_fd < 0) {
 			unlink(tmpfile);
-			panic("Could not reopen stub binary: %d", -errno);
+			os_warn("Could not reopen stub binary: %d\n", -errno);
+			exit(1);
 		}
 
 		unlink(tmpfile);
 		free(tmpfile);
 	}
-
-	return 0;
 }
-__initcall(init_stub_exe_fd);
 
 int using_seccomp;
 
@@ -453,8 +463,7 @@ int start_userspace(struct mm_id *mm_id)
 	int status, n, err;
 
 	/* setup a temporary stack page */
-	stack = mmap(NULL, UM_KERN_PAGE_SIZE,
-		     PROT_READ | PROT_WRITE | PROT_EXEC,
+	stack = mmap(NULL, UM_KERN_PAGE_SIZE, PROT_READ | PROT_WRITE,
 		     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (stack == MAP_FAILED) {
 		err = -errno;

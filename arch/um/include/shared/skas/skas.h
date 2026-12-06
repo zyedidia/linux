@@ -9,6 +9,7 @@
 #include <sysdep/ptrace.h>
 
 extern int using_seccomp;
+extern int stub_exe_fd;
 
 extern void new_thread_handler(void);
 extern void handle_syscall(struct uml_pt_regs *regs);

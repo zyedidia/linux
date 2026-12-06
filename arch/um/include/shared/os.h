@@ -310,6 +310,7 @@ static inline void os_free_shstk(unsigned long ssp)
 #endif
 
 /* skas/process.c */
+void init_stub_exe_fd(void);
 extern int is_skas_winch(int pid, int fd, void *data);
 extern int start_userspace(struct mm_id *mm_id);
 extern void userspace(struct uml_pt_regs *regs);

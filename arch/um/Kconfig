@@ -273,6 +273,26 @@ config UML_SHADOW_STACK
 
 	  If unsure, say N.
 
+config UML_WX
+	bool "Keep kernel memory writable or executable, but not both"
+	depends on 64BIT && STATIC_LINK && STRICT_KERNEL_RWX && !MODULES
+	help
+	  UML's page tables have no execute permission, so every page of
+	  the kernel is executable, the mapping of physical memory
+	  included. With this option, the text of the UML binary and the
+	  host's vDSO are the only executable memory in UML's own address
+	  space, and a kernel instruction fetch from any other memory
+	  stops UML. The kernel never makes other memory executable, and
+	  under the sandbox option the host traps every executable mapping
+	  that does not come from the stub of a guest process or the stub
+	  executable. UML's memory files cannot be executed as programs.
+
+	  Module text would need to become executable at runtime, so this
+	  needs a kernel without modules, and a statically linked UML loads
+	  no libraries that could need an executable stack.
+
+	  If unsure, say N.
+
 config PGTABLE_LEVELS
 	int
 	default 4 if 64BIT

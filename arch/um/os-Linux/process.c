@@ -93,6 +93,8 @@ int os_map_memory(void *virt, int fd, unsigned long long off, unsigned long len,
 	prot = (r ? PROT_READ : 0) | (w ? PROT_WRITE : 0) |
 		(x ? PROT_EXEC : 0);
 
+	if (IS_ENABLED(CONFIG_UML_WX) && x)
+		return -EPERM;
 	loc = mmap64((void *) virt, len, prot, MAP_SHARED | MAP_FIXED,
 		     fd, off);
 	if (loc == MAP_FAILED)
@@ -112,6 +114,8 @@ int os_protect_memory(void *addr, unsigned long len, int r, int w, int x)
 	int prot = ((r ? PROT_READ : 0) | (w ? PROT_WRITE : 0) |
 		    (x ? PROT_EXEC : 0));
 
+	if (IS_ENABLED(CONFIG_UML_WX) && x)
+		return -EPERM;
 	if (mprotect(addr, len, prot) < 0)
 		return -errno;
 

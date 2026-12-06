@@ -10,12 +10,15 @@
  * traps the system calls that it denies.
  */
 
+#include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -23,6 +26,7 @@
 #include <linux/filter.h>
 #include <linux/sched.h>
 #include <linux/seccomp.h>
+#include <asm/prctl.h>
 #if IS_ENABLED(CONFIG_UML_VDUSE)
 /* The tree's header, since the host's may lack newer VDUSE ioctls. */
 #include "../../../include/uapi/linux/vduse.h"
@@ -30,6 +34,7 @@
 #if IS_ENABLED(CONFIG_UML_PCI_OVER_VFIO)
 #include <linux/vfio.h>
 #endif
+#include <as-layout.h>
 #include <init.h>
 #include <os.h>
 #include <skas.h>
@@ -86,7 +91,6 @@ static const unsigned int allowed_syscalls[] = {
 #endif
 	__NR_mprotect,
 	__NR_madvise,
-	__NR_memfd_create,
 	__NR_rt_sigaction,
 	__NR_rt_sigprocmask,
 	__NR_rt_sigreturn,
@@ -105,12 +109,10 @@ static const unsigned int allowed_syscalls[] = {
 	__NR_getpgrp,
 	__NR_uname,
 	__NR_getrandom,
-	__NR_arch_prctl,
 	__NR_set_robust_list,
 	__NR_rseq,
 	__NR_setsid,
 	__NR_wait4,
-	__NR_execveat,
 	__NR_exit,
 	__NR_exit_group,
 };
@@ -168,11 +170,26 @@ static const unsigned int allowed_prctls[] = {
 	PR_SET_NO_NEW_PRIVS,
 };
 
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
+
+/* UML's memory files can be mapped executable but not executed. */
+static const unsigned int allowed_memfd_flags[] = {
+	MFD_NOEXEC_SEAL | MFD_CLOEXEC,
+};
+
+/* The stub of a guest process sets the guest's FS and GS bases. */
+static const unsigned int allowed_arch_prctls[] = {
+	ARCH_SET_FS,
+	ARCH_SET_GS,
+};
+
 #define CLONE_NAMESPACES (CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | \
 			  CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | \
 			  CLONE_NEWNET)
 
-static struct sock_filter filter[256];
+static struct sock_filter filter[512];
 static unsigned short filter_len;
 
 static void __init emit(unsigned short code, unsigned int k, unsigned int jt,
@@ -220,19 +237,166 @@ static void __init allow_args(unsigned int nr, int arg,
 }
 
 /*
- * Allow system call nr if the low 32 bits of its first two arguments are a0
- * and a1, and trap it otherwise.
+ * Allow system call nr if the low 32 bits of argument i0 are v0 and those of
+ * argument i1 are v1, and trap it otherwise. The accumulator holds the system
+ * call number before and after this block.
  */
-static void __init allow_arg_pair(unsigned int nr, unsigned int a0,
-				  unsigned int a1)
+static void __init allow_arg_pair(unsigned int nr, int i0, unsigned int v0,
+				  int i1, unsigned int v1)
 {
 	emit(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 6);
-	load(offsetof(struct seccomp_data, args[0]));
-	emit(BPF_JMP | BPF_JEQ | BPF_K, a0, 0, 3);
-	load(offsetof(struct seccomp_data, args[1]));
-	ret_if(a1, SECCOMP_RET_ALLOW);
+	load(offsetof(struct seccomp_data, args[i0]));
+	emit(BPF_JMP | BPF_JEQ | BPF_K, v0, 0, 3);
+	load(offsetof(struct seccomp_data, args[i1]));
+	ret_if(v1, SECCOMP_RET_ALLOW);
 	ret(SECCOMP_RET_TRAP);
 }
+
+#if IS_ENABLED(CONFIG_UML_WX)
+
+#define IP_LO	offsetof(struct seccomp_data, instruction_pointer)
+#define IP_HI	(IP_LO + 4)
+
+/* Emit a jump whose targets the caller sets once it has emitted them. */
+static unsigned short __init jump(unsigned short code, unsigned int k)
+{
+	emit(BPF_JMP | code, k, 0, 0);
+	return filter_len - 1;
+}
+
+/* Return the offset from a jump to the next instruction. */
+static unsigned int __init offset_to_next(unsigned short insn)
+{
+	unsigned int off = filter_len - insn - 1;
+
+	if (off > 255) {
+		os_warn("The sandbox filter is too large\n");
+		exit(1);
+	}
+	return off;
+}
+
+/* Point the true or the false branch of a jump at the next instruction. */
+static void __init land_jt(unsigned short insn)
+{
+	filter[insn].jt = offset_to_next(insn);
+}
+
+static void __init land_jf(unsigned short insn)
+{
+	filter[insn].jf = offset_to_next(insn);
+}
+
+/*
+ * Allow the system call if its instruction pointer is in [lo, hi]. The
+ * accumulator is clobbered.
+ */
+static void __init allow_ip_range(unsigned long lo, unsigned long hi)
+{
+	unsigned long top = lo | 0xffffffffUL;
+	unsigned short high, below, above;
+
+	if (hi > top) {
+		allow_ip_range(lo, top);
+		allow_ip_range(top + 1, hi);
+		return;
+	}
+	load(IP_HI);
+	high = jump(BPF_JEQ | BPF_K, lo >> 32);
+	load(IP_LO);
+	below = jump(BPF_JGE | BPF_K, (unsigned int)lo);
+	above = jump(BPF_JGT | BPF_K, (unsigned int)hi);
+	ret(SECCOMP_RET_ALLOW);
+	land_jf(high);
+	land_jf(below);
+	land_jt(above);
+}
+
+extern char stub_exe_start[], stub_exe_end[];
+extern char __binary_start[], _etext[];
+
+/*
+ * Find the executable segment of the stub executable, which a new guest
+ * process runs at its link address before it jumps to the stub.
+ */
+static void __init stub_exe_text(unsigned long *lo, unsigned long *hi)
+{
+	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)stub_exe_start;
+	unsigned long size = stub_exe_end - stub_exe_start;
+	const Elf64_Phdr *ph;
+	int i, found = 0;
+
+	if (size < sizeof(*eh) || eh->e_type != ET_EXEC ||
+	    eh->e_phentsize != sizeof(*ph) || eh->e_phoff > size ||
+	    eh->e_phnum > (size - eh->e_phoff) / sizeof(*ph))
+		goto bad;
+	ph = (const Elf64_Phdr *)(stub_exe_start + eh->e_phoff);
+	for (i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X))
+			continue;
+		if (found++ || !ph[i].p_memsz)
+			goto bad;
+		*lo = ph[i].p_vaddr;
+		*hi = ph[i].p_vaddr + ph[i].p_memsz - 1;
+	}
+	if (found)
+		return;
+bad:
+	os_warn("The stub executable needs one executable segment at a fixed address\n");
+	exit(1);
+}
+
+/* Stop UML if [lo, hi] overlaps the text of UML's own image. */
+static void __init check_outside_image(unsigned long lo, unsigned long hi)
+{
+	if (lo < (unsigned long)_etext && hi >= (unsigned long)__binary_start) {
+		os_warn("The stub or the stub executable overlaps UML's text\n");
+		exit(1);
+	}
+}
+
+/*
+ * Trap system call nr if its prot, the third argument, has PROT_EXEC, unless
+ * it comes from the stub code of a guest process, which maps the guest's
+ * code, or is an mmap of the stub code page from the stub executable.
+ * Nothing in UML's own address space is executable at either. The address
+ * is fixed here, since the stub executable takes it from startup data that
+ * UML writes. The accumulator holds the system call number before and
+ * after.
+ */
+static void __init trap_exec(unsigned int nr)
+{
+	unsigned short skip, noexec, low, high;
+	unsigned long lo, hi;
+
+	stub_exe_text(&lo, &hi);
+	check_outside_image(lo, hi);
+	check_outside_image(STUB_CODE, STUB_DATA - 1);
+	if (STUB_CODE <= hi && STUB_DATA > lo) {
+		os_warn("The stub overlaps the stub executable\n");
+		exit(1);
+	}
+
+	skip = jump(BPF_JEQ | BPF_K, nr);
+	load(offsetof(struct seccomp_data, args[2]));
+	noexec = jump(BPF_JSET | BPF_K, PROT_EXEC);
+	allow_ip_range(STUB_CODE, STUB_DATA - 1);
+	if (nr == __NR_mmap) {
+		load(offsetof(struct seccomp_data, args[0]));
+		low = jump(BPF_JEQ | BPF_K, (unsigned int)STUB_CODE);
+		load(offsetof(struct seccomp_data, args[0]) + 4);
+		high = jump(BPF_JEQ | BPF_K, STUB_CODE >> 32);
+		allow_ip_range(lo, hi);
+		land_jf(low);
+		land_jf(high);
+	}
+	ret(SECCOMP_RET_TRAP);
+	land_jf(noexec);
+	load(offsetof(struct seccomp_data, nr));
+	land_jf(skip);
+}
+
+#endif
 
 static void __init build_filter(void)
 {
@@ -242,6 +406,11 @@ static void __init build_filter(void)
 	emit(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0);
 	ret(SECCOMP_RET_TRAP);
 	load(offsetof(struct seccomp_data, nr));
+
+#if IS_ENABLED(CONFIG_UML_WX)
+	trap_exec(__NR_mmap);
+	trap_exec(__NR_mprotect);
+#endif
 
 	for (i = 0; i < ARRAY_SIZE(allowed_syscalls); i++)
 		ret_if(allowed_syscalls[i], SECCOMP_RET_ALLOW);
@@ -269,14 +438,27 @@ static void __init build_filter(void)
 	ret(SECCOMP_RET_TRAP);
 
 	allow_args(__NR_prctl, 0, allowed_prctls, ARRAY_SIZE(allowed_prctls));
+	allow_args(__NR_arch_prctl, 0, allowed_arch_prctls,
+		   ARRAY_SIZE(allowed_arch_prctls));
+	allow_args(__NR_memfd_create, 1, allowed_memfd_flags,
+		   ARRAY_SIZE(allowed_memfd_flags));
 	/* A datagram socket can send to any address. */
-	allow_arg_pair(__NR_socketpair, AF_UNIX, SOCK_STREAM);
+	allow_arg_pair(__NR_socketpair, 0, AF_UNIX, 1, SOCK_STREAM);
+	/*
+	 * A new guest process executes the stub executable's descriptor. A
+	 * path that is not empty overrides the descriptor, and the launcher's
+	 * empty root and Landlock rules leave no program at any path. Every
+	 * memfd that UML can create is sealed against execution, so the
+	 * descriptor's number can only name the stub executable or a file
+	 * that the launcher passed or sent.
+	 */
+	allow_arg_pair(__NR_execveat, 0, stub_exe_fd, 4, AT_EMPTY_PATH);
 	/*
 	 * The stub adds its filter with only TSYNC. Other flags can create a
 	 * listener fd or turn off a speculation mitigation.
 	 */
-	allow_arg_pair(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
-		       SECCOMP_FILTER_FLAG_TSYNC);
+	allow_arg_pair(__NR_seccomp, 0, SECCOMP_SET_MODE_FILTER,
+		       1, SECCOMP_FILTER_FLAG_TSYNC);
 
 	ret(SECCOMP_RET_TRAP);
 }

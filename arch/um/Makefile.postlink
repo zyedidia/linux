@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0
+# ===========================================================================
+# Post-link UML pass
+# ===========================================================================
+#
+# Check that no segment of a W^X kernel is both writable and executable.
+
+PHONY := __archpost
+__archpost:
+
+-include include/config/auto.conf
+include $(srctree)/scripts/Kbuild.include
+
+quiet_cmd_check_wx = CHKWX   $@
+      cmd_check_wx = $(CONFIG_SHELL) $(srctree)/arch/um/scripts/check-wx.sh \
+			"$(OBJDUMP)" "$@" || { rm -f $@; false; }
+
+vmlinux vmlinux.unstripped: FORCE
+	@true
+ifdef CONFIG_UML_WX
+	$(call cmd,check_wx)
+endif
+
+clean:
+	@true
+
+PHONY += FORCE clean
+
+FORCE:
+
+.PHONY: $(PHONY)

@@ -327,6 +327,16 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 	if (!is_user && regs)
 		current->thread.segv_regs = container_of(regs, struct pt_regs, regs);
 
+#ifdef CONFIG_UML_WX
+	/* Under W^X, a kernel instruction fetch fault is never fixable. */
+	if (!is_user && SEGV_IS_FIXABLE(&fi) && FAULT_EXEC(fi)) {
+		if (regs)
+			show_regs(container_of(regs, struct pt_regs, regs));
+		panic("Kernel instruction fetch from non-executable or unmapped memory at 0x%lx, ip 0x%lx",
+		      address, ip);
+	}
+#endif
+
 	if (!is_user && address >= start_vm && address < end_vm) {
 		/*
 		 * Kernel has pending updates from set_ptes that were not

@@ -104,7 +104,7 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
 	physmem_fd = create_mem_file(len);
 
 	err = os_map_memory((void *) reserve_end, physmem_fd, reserve,
-			    map_size, 1, 1, 1);
+			    map_size, 1, 1, !IS_ENABLED(CONFIG_UML_WX));
 	if (err < 0) {
 		os_warn("setup_physmem - mapping %lu bytes of memory at 0x%p "
 			"failed - errno = %d\n", map_size,
@@ -128,7 +128,8 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
 	 * from physmem_fd, so it needs to be written out there.
 	 */
 	os_seek_file(physmem_fd, __pa(__syscall_stub_start));
-	os_write_file(physmem_fd, __syscall_stub_start, PAGE_SIZE);
+	os_write_file(physmem_fd, __syscall_stub_start,
+		      __syscall_stub_end - __syscall_stub_start);
 
 	memblock_add(__pa(start), len);
 	memblock_reserve(__pa(start), reserve);

@@ -25,10 +25,16 @@ struct vm_ops {
 		     unsigned long virt, unsigned long len);
 };
 
+/*
+ * UML's page tables make every kernel page executable. Under W^X, no page
+ * outside the kernel image is.
+ */
 static int kern_map(struct mm_id *mm_idp,
 		    unsigned long virt, unsigned long len, int prot,
 		    int phys_fd, unsigned long long offset)
 {
+	if (IS_ENABLED(CONFIG_UML_WX))
+		prot &= ~UM_PROT_EXEC;
 	return os_map_memory((void *)virt, phys_fd, offset, len,
 			     prot & UM_PROT_READ, prot & UM_PROT_WRITE,
 			     prot & UM_PROT_EXEC);
