@@ -93,7 +93,8 @@ struct vring_desc_state_packed {
 	struct vring_packed_desc *indir_desc;
 	u16 num;			/* Descriptor list length. */
 	u16 last;			/* The last desc state in a list. */
-	u32 total_in_len;		/* In length for the skipped buffer. */
+	/* Writable length of the buffer. */
+	u32 total_in_len;
 };
 
 struct vring_desc_extra {
@@ -206,6 +207,9 @@ struct vring_virtqueue {
 
 	/* Host publishes avail event idx */
 	bool event;
+
+	/* Used lengths are checked against the buffers' writable lengths. */
+	bool validate_used_len;
 
 	enum vq_layout layout;
 
@@ -341,6 +345,19 @@ static inline bool virtqueue_is_in_order(const struct vring_virtqueue *vq)
 {
 	return vq->layout == VQ_LAYOUT_SPLIT_IN_ORDER ||
 	       vq->layout == VQ_LAYOUT_PACKED_IN_ORDER;
+}
+
+/*
+ * Mark the queue broken if the device reports more bytes written to a buffer
+ * than the buffer has room for, when the queue checks used lengths.
+ */
+static bool used_len_bad(struct vring_virtqueue *vq, unsigned int len,
+			 u32 in_len)
+{
+	if (likely(!vq->validate_used_len || len <= in_len))
+		return false;
+	BAD_RING(vq, "used len %u is larger than in len %u\n", len, in_len);
+	return true;
 }
 
 static bool virtqueue_use_indirect(const struct vring_virtqueue *vq,
@@ -660,7 +677,6 @@ static inline int virtqueue_add_split(struct vring_virtqueue *vq,
 	struct scatterlist *sg;
 	struct vring_desc *desc;
 	unsigned int i, n, avail, descs_used, err_idx, sg_count = 0;
-	/* Total length for in-order */
 	unsigned int total_in_len = 0;
 	int head;
 	bool indirect;
@@ -782,7 +798,6 @@ static inline int virtqueue_add_split(struct vring_virtqueue *vq,
 		vq->free_head += descs_used;
 		if (vq->free_head >= vq->split.vring.num)
 			vq->free_head -= vq->split.vring.num;
-		vq->split.desc_state[head].total_in_len = total_in_len;
 	} else if (indirect)
 		vq->free_head = vq->split.desc_extra[head].next;
 	else
@@ -790,6 +805,7 @@ static inline int virtqueue_add_split(struct vring_virtqueue *vq,
 
 	/* Store token and indirect buffer state. */
 	vq->split.desc_state[head].data = data;
+	vq->split.desc_state[head].total_in_len = total_in_len;
 	if (indirect)
 		vq->split.desc_state[head].indir_desc = desc;
 	else
@@ -1000,6 +1016,8 @@ static void *virtqueue_get_buf_ctx_split(struct vring_virtqueue *vq,
 		BAD_RING(vq, "id %u is not a head!\n", i);
 		return NULL;
 	}
+	if (used_len_bad(vq, *len, vq->split.desc_state[i].total_in_len))
+		return NULL;
 
 	/* detach_buf_split clears data, so grab it now. */
 	ret = vq->split.desc_state[i].data;
@@ -1066,6 +1084,9 @@ static void *virtqueue_get_buf_ctx_split_in_order(struct vring_virtqueue *vq,
 		BAD_RING(vq, "id %u is not a head!\n", last_used);
 		return NULL;
 	}
+	if (used_len_bad(vq, *len,
+			 vq->split.desc_state[last_used].total_in_len))
+		return NULL;
 
 	/* detach_buf_split clears data, so grab it now. */
 	ret = vq->split.desc_state[last_used].data;
@@ -1366,6 +1387,7 @@ static struct virtqueue *__vring_new_virtqueue_split(unsigned int index,
 	vq->we_own_ring = false;
 	vq->notify = notify;
 	vq->weak_barriers = weak_barriers;
+	vq->validate_used_len = false;
 #ifdef CONFIG_VIRTIO_HARDEN_NOTIFICATION
 	vq->broken = true;
 #else
@@ -1671,7 +1693,7 @@ static inline int virtqueue_add_packed(struct vring_virtqueue *vq,
 {
 	struct vring_packed_desc *desc;
 	struct scatterlist *sg;
-	unsigned int i, n, c, descs_used, err_idx, len;
+	unsigned int i, n, c, descs_used, err_idx, len, total_in_len = 0;
 	__le16 head_flags, flags;
 	u16 head, id, prev, curr, avail_used_flags;
 	int err;
@@ -1753,6 +1775,8 @@ static inline int virtqueue_add_packed(struct vring_virtqueue *vq,
 				vq->packed.desc_extra[curr].flags =
 					le16_to_cpu(flags);
 			}
+			if (n >= out_sgs)
+				total_in_len += len;
 			prev = curr;
 			curr = vq->packed.desc_extra[curr].next;
 
@@ -1780,6 +1804,7 @@ static inline int virtqueue_add_packed(struct vring_virtqueue *vq,
 	vq->packed.desc_state[id].data = data;
 	vq->packed.desc_state[id].indir_desc = ctx;
 	vq->packed.desc_state[id].last = prev;
+	vq->packed.desc_state[id].total_in_len = total_in_len;
 
 	/*
 	 * A driver MUST NOT make the first descriptor in the list
@@ -2190,6 +2215,9 @@ static void *virtqueue_get_buf_ctx_packed_in_order(struct vring_virtqueue *vq,
 		BAD_RING(vq, "id %u is not a head!\n", last_used);
 		return NULL;
 	}
+	if (used_len_bad(vq, *len,
+			 vq->packed.desc_state[last_used].total_in_len))
+		return NULL;
 
 	/* detach_buf_packed clears data, so grab it now. */
 	ret = vq->packed.desc_state[last_used].data;
@@ -2243,6 +2271,8 @@ static void *virtqueue_get_buf_ctx_packed(struct vring_virtqueue *vq,
 		BAD_RING(vq, "id %u is not a head!\n", id);
 		return NULL;
 	}
+	if (used_len_bad(vq, *len, vq->packed.desc_state[id].total_in_len))
+		return NULL;
 
 	/* detach_buf_packed clears data, so grab it now. */
 	ret = vq->packed.desc_state[id].data;
@@ -2586,6 +2616,7 @@ static struct virtqueue *__vring_new_virtqueue_packed(unsigned int index,
 	vq->we_own_ring = false;
 	vq->notify = notify;
 	vq->weak_barriers = weak_barriers;
+	vq->validate_used_len = false;
 #ifdef CONFIG_VIRTIO_HARDEN_NOTIFICATION
 	vq->broken = true;
 #else
@@ -3618,6 +3649,20 @@ void __virtqueue_unbreak(struct virtqueue *_vq)
 	WRITE_ONCE(vq->broken, false);
 }
 EXPORT_SYMBOL_GPL(__virtqueue_unbreak);
+
+/**
+ * virtqueue_validate_used_len - check used lengths against the buffers
+ * @_vq: the struct virtqueue
+ *
+ * The queue is marked broken when the device reports a used length larger
+ * than the writable length of the buffer. The caller must call this before
+ * it adds the first buffer.
+ */
+void virtqueue_validate_used_len(struct virtqueue *_vq)
+{
+	to_vvq(_vq)->validate_used_len = true;
+}
+EXPORT_SYMBOL_GPL(virtqueue_validate_used_len);
 
 bool virtqueue_is_broken(const struct virtqueue *_vq)
 {

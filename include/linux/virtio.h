@@ -118,6 +118,8 @@ void *virtqueue_detach_unused_buf(struct virtqueue *vq);
 
 unsigned int virtqueue_get_vring_size(const struct virtqueue *vq);
 
+void virtqueue_validate_used_len(struct virtqueue *vq);
+
 bool virtqueue_is_broken(const struct virtqueue *vq);
 
 const struct vring *virtqueue_get_vring(const struct virtqueue *vq);

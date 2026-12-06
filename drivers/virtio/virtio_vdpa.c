@@ -195,6 +195,9 @@ virtio_vdpa_setup_vq(struct virtio_device *vdev, unsigned int index,
 		goto error_new_virtqueue;
 	}
 
+	/* A vDPA device may be served from userspace by VDUSE. */
+	virtqueue_validate_used_len(vq);
+
 	if (index == 0)
 		vdev->vmap = map;
 
